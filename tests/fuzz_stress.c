@@ -1,0 +1,436 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "stress.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FUZZ_ASSERT(cond)                                                      \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FUZZ_ASSERT failed at %s:%d: %s\n", __FILE__,     \
+                    __LINE__, #cond);                                          \
+            abort();                                                           \
+        }                                                                      \
+    } while (0)
+
+static void verify_solved_invariants(const StressModel* m) {
+    FUZZ_ASSERT(stress_model_get_last_error(m) == STRESS_OK);
+
+    int nj = stress_model_get_num_joints(m);
+    int nm = stress_model_get_num_members(m);
+    const double* disp = stress_model_get_displacements(m);
+    const double* react = stress_model_get_reactions(m);
+    const double* mf = stress_model_get_member_forces(m);
+
+    FUZZ_ASSERT(disp != NULL);
+    FUZZ_ASSERT(react != NULL);
+    if (nm > 0) FUZZ_ASSERT(mf != NULL);
+
+    for (int i = 0; i < nj * 3; i++) {
+        FUZZ_ASSERT(isfinite(disp[i]));
+        FUZZ_ASSERT(isfinite(react[i]));
+    }
+    for (int i = 0; i < nm * 6; i++) {
+        FUZZ_ASSERT(isfinite(mf[i]));
+    }
+
+    for (int i = 0; i < nj; i++) {
+        const Joint* j = stress_model_get_joint(m, i);
+        FUZZ_ASSERT(j != NULL);
+        if (!stress_joint_get_is_support(j)) {
+            FUZZ_ASSERT(react[i * 3 + 0] == 0.0);
+            FUZZ_ASSERT(react[i * 3 + 1] == 0.0);
+            FUZZ_ASSERT(react[i * 3 + 2] == 0.0);
+        } else {
+            const char* rel = stress_joint_get_releases(j);
+            FUZZ_ASSERT(rel != NULL);
+            if (strstr(rel, "FZ")) {
+                FUZZ_ASSERT(react[i * 3 + 0] == 0.0);
+            } else {
+                FUZZ_ASSERT(disp[i * 3 + 0] == 0.0);
+            }
+            if (strstr(rel, "MX")) {
+                FUZZ_ASSERT(react[i * 3 + 1] == 0.0);
+            } else {
+                FUZZ_ASSERT(disp[i * 3 + 1] == 0.0);
+            }
+            if (strstr(rel, "MY")) {
+                FUZZ_ASSERT(react[i * 3 + 2] == 0.0);
+            } else {
+                FUZZ_ASSERT(disp[i * 3 + 2] == 0.0);
+            }
+        }
+    }
+}
+
+static void touch_all_getters(const StressModel* m) {
+    (void)stress_model_get_E(m);
+    (void)stress_model_get_G(m);
+    (void)stress_model_get_type(m);
+    (void)stress_model_get_max_joints(m);
+    (void)stress_model_get_max_members(m);
+    (void)stress_model_get_max_joint_loads(m);
+    (void)stress_model_get_max_member_loads(m);
+
+    int nj = stress_model_get_num_joints(m);
+    for (int i = 0; i < nj; i++) {
+        const Joint* j = stress_model_get_joint(m, i);
+        FUZZ_ASSERT(j != NULL);
+        (void)stress_joint_get_id(j);
+        (void)stress_joint_get_x(j);
+        (void)stress_joint_get_y(j);
+        (void)stress_joint_get_is_support(j);
+        (void)stress_joint_get_releases(j);
+    }
+    int nm = stress_model_get_num_members(m);
+    for (int i = 0; i < nm; i++) {
+        const Member* mem = stress_model_get_member(m, i);
+        FUZZ_ASSERT(mem != NULL);
+        (void)stress_member_get_id(mem);
+        (void)stress_member_get_j1_id(mem);
+        (void)stress_member_get_j2_id(mem);
+        (void)stress_member_get_az(mem);
+        (void)stress_member_get_iy(mem);
+        (void)stress_member_get_ix(mem);
+    }
+    int njl = stress_model_get_num_joint_loads(m);
+    for (int i = 0; i < njl; i++) {
+        const JointLoad* jl = stress_model_get_joint_load(m, i);
+        FUZZ_ASSERT(jl != NULL);
+        (void)stress_joint_load_get_jid(jl);
+        (void)stress_joint_load_get_type(jl);
+        (void)stress_joint_load_get_axis(jl);
+        (void)stress_joint_load_get_magnitude(jl);
+    }
+    int nml = stress_model_get_num_member_loads(m);
+    for (int i = 0; i < nml; i++) {
+        const MemberLoad* ml = stress_model_get_member_load(m, i);
+        FUZZ_ASSERT(ml != NULL);
+        (void)stress_member_load_get_mid(ml);
+        (void)stress_member_load_get_axis(ml);
+        (void)stress_member_load_get_type(ml);
+        (void)stress_member_load_get_vals(ml);
+    }
+}
+
+typedef struct {
+    const uint8_t* data;
+    size_t size;
+    size_t pos;
+} ByteReader;
+
+static uint8_t next_u8(ByteReader* br) {
+    if (br->pos >= br->size) return 0;
+    return br->data[br->pos++];
+}
+
+static int next_i8_range(ByteReader* br, int mod) {
+    return (int)(next_u8(br) % (unsigned int)mod);
+}
+
+static double next_scaled_double(ByteReader* br, double scale) {
+    int8_t v = (int8_t)next_u8(br);
+    return (double)v * scale;
+}
+
+static void check_mutator_post(StressModel* m, int rc) {
+    if (rc == 0) {
+        FUZZ_ASSERT(stress_model_get_last_error(m) == STRESS_OK);
+        FUZZ_ASSERT(stress_model_get_displacements(m) == NULL);
+        FUZZ_ASSERT(stress_model_get_reactions(m) == NULL);
+        FUZZ_ASSERT(stress_model_get_member_forces(m) == NULL);
+    } else {
+        FUZZ_ASSERT(rc == -1);
+        FUZZ_ASSERT(stress_model_get_last_error(m) != STRESS_OK);
+    }
+}
+
+static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
+    static const char* const rel_table[] = {
+        NULL, "", "FZ", "MX", "MY", "MXMY", "FZMX", "FZ MY", "BOGUS"
+    };
+    static const char axis_table[] = {'X', 'Y', 'Z', 'x', 'y', 'z', 'W', '\0'};
+    static const char mtype_table[] = {'U', 'C', 'L', 'u', 'c', 'l', 'Q'};
+    static const char* const type_table[] = {
+        "PLANE GRID", "plane grid", "PLANE FRAME", ""
+    };
+
+    StressModel* m = stress_create();
+    FUZZ_ASSERT(m != NULL);
+
+    ByteReader br = {.data = data, .size = size, .pos = 1};
+    int ops = 0;
+    while (br.pos < br.size && ops < 64) {
+        ops++;
+        uint8_t op = next_u8(&br) % 16;
+        int rc = 0;
+        switch (op) {
+            case 0:
+                rc = stress_model_set_E(m, next_scaled_double(&br, 1.0e5));
+                check_mutator_post(m, rc);
+                break;
+            case 1:
+                rc = stress_model_set_G(m, next_scaled_double(&br, 1.0e5));
+                check_mutator_post(m, rc);
+                break;
+            case 2:
+                rc = stress_model_set_type(m, type_table[next_i8_range(&br, 4)]);
+                check_mutator_post(m, rc);
+                break;
+            case 3:
+            case 4: {
+                int id = next_i8_range(&br, 12);
+                double x = next_scaled_double(&br, 0.5);
+                double y = next_scaled_double(&br, 0.5);
+                int sup = (int)(next_u8(&br) & 1U);
+                const char* rel = rel_table[next_i8_range(&br, 9)];
+                if (op == 3) {
+                    rc = stress_model_add_joint(m, id, x, y, sup, rel);
+                } else {
+                    int idx = (int)next_u8(&br) % 16 - 1;
+                    rc = stress_model_insert_joint(m, idx, id, x, y, sup, rel);
+                }
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 5: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                int id = next_i8_range(&br, 12);
+                double x = next_scaled_double(&br, 0.5);
+                double y = next_scaled_double(&br, 0.5);
+                int sup = (int)(next_u8(&br) & 1U);
+                const char* rel = rel_table[next_i8_range(&br, 9)];
+                rc = stress_model_update_joint(m, idx, id, x, y, sup, rel);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 6: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_delete_joint(m, idx);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 7:
+            case 8: {
+                int id = next_i8_range(&br, 12);
+                int j1 = next_i8_range(&br, 12);
+                int j2 = next_i8_range(&br, 12);
+                double az = next_scaled_double(&br, 0.05);
+                double iy = next_scaled_double(&br, 1.0e-3);
+                double ix = next_scaled_double(&br, 1.0e-3);
+                if (op == 7) {
+                    rc = stress_model_add_member(m, id, j1, j2, az, iy, ix);
+                } else {
+                    int idx = (int)next_u8(&br) % 16 - 1;
+                    rc = stress_model_insert_member(m, idx, id, j1, j2, az, iy, ix);
+                }
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 9: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                int id = next_i8_range(&br, 12);
+                int j1 = next_i8_range(&br, 12);
+                int j2 = next_i8_range(&br, 12);
+                rc = stress_model_update_member(m, idx, id, j1, j2, 0.0, 1.0e-3, 1.0e-3);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 10: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_delete_member(m, idx);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 11: {
+                int jid = next_i8_range(&br, 12);
+                char ax = axis_table[next_i8_range(&br, 8)];
+                double mag = next_scaled_double(&br, 1.0);
+                rc = stress_model_add_joint_load(m, jid, ax, mag);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 12: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_delete_joint_load(m, idx);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 13: {
+                int mid = next_i8_range(&br, 12);
+                char ax = axis_table[next_i8_range(&br, 8)];
+                char mt = mtype_table[next_i8_range(&br, 7)];
+                double vals[4] = {
+                    next_scaled_double(&br, 0.5),
+                    next_scaled_double(&br, 0.25),
+                    next_scaled_double(&br, 0.25),
+                    next_scaled_double(&br, 0.25)
+                };
+                rc = stress_model_add_member_load(m, mid, ax, mt, vals);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 14: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_delete_member_load(m, idx);
+                check_mutator_post(m, rc);
+                break;
+            }
+            default: {
+                if (stress_model_get_num_joints(m) <= 64 &&
+                    stress_model_get_num_members(m) <= 128) {
+                    int src = stress_solve(m);
+                    if (src == 0) {
+                        verify_solved_invariants(m);
+                    } else {
+                        FUZZ_ASSERT(src == -1);
+                        FUZZ_ASSERT(stress_model_get_last_error(m) != STRESS_OK);
+                        FUZZ_ASSERT(stress_model_get_displacements(m) == NULL);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    touch_all_getters(m);
+    stress_free(m);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size);
+
+int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    if (!data || size > 16384) return 0;
+
+    /* Path A: stress_load_buffer + getters + solve */
+    StressModel* m = stress_create();
+    FUZZ_ASSERT(m != NULL);
+    int lrc = stress_load_buffer(m, (const char*)data, size);
+    if (lrc != 0) {
+        FUZZ_ASSERT(stress_model_get_last_error(m) != STRESS_OK);
+        FUZZ_ASSERT(stress_model_get_num_joints(m) == 0);
+        FUZZ_ASSERT(stress_model_get_num_members(m) == 0);
+    } else {
+        FUZZ_ASSERT(stress_model_get_last_error(m) == STRESS_OK);
+        touch_all_getters(m);
+        if (stress_model_get_num_joints(m) <= 64 &&
+            stress_model_get_num_members(m) <= 128) {
+            int src = stress_solve(m);
+            if (src == 0) {
+                verify_solved_invariants(m);
+            } else {
+                FUZZ_ASSERT(src == -1);
+                FUZZ_ASSERT(stress_model_get_last_error(m) != STRESS_OK);
+                FUZZ_ASSERT(stress_model_get_displacements(m) == NULL);
+            }
+        }
+    }
+
+#if !defined(_WIN32)
+    /* Path B: differential stress_load_stream vs stress_load_buffer */
+    if (size > 0 && size <= 2048 && (data[0] & 3U) == 0) {
+        char* copy = malloc(size);
+        FUZZ_ASSERT(copy != NULL);
+        memcpy(copy, data, size);
+        FILE* f = fmemopen(copy, size, "rb");
+        if (f) {
+            StressModel* ms = stress_create();
+            FUZZ_ASSERT(ms != NULL);
+            int s_rc = stress_load_stream(ms, f);
+            fclose(f);
+            if (memchr(data, '\0', size) == NULL) {
+                FUZZ_ASSERT(s_rc == lrc);
+                FUZZ_ASSERT(stress_model_get_num_joints(ms) ==
+                            stress_model_get_num_joints(m));
+                FUZZ_ASSERT(stress_model_get_num_members(ms) ==
+                            stress_model_get_num_members(m));
+                FUZZ_ASSERT(stress_model_get_num_joint_loads(ms) ==
+                            stress_model_get_num_joint_loads(m));
+                FUZZ_ASSERT(stress_model_get_num_member_loads(ms) ==
+                            stress_model_get_num_member_loads(m));
+            }
+            stress_free(ms);
+        }
+        free(copy);
+    }
+#endif
+
+    stress_free(m);
+
+    /* Path C: structured mutator/getter state-machine fuzzing */
+    if (size >= 4 && (data[0] & 3U) == 1) {
+        fuzz_mutator_state_machine(data, size);
+    }
+
+    return 0;
+}
+
+#ifndef STRESS_LIBFUZZER
+static void run_file_input(const char* path) {
+    FILE* f = fopen(path, "rb");
+    FUZZ_ASSERT(f != NULL);
+    FUZZ_ASSERT(fseek(f, 0, SEEK_END) == 0);
+    long sz = ftell(f);
+    FUZZ_ASSERT(sz >= 0);
+    FUZZ_ASSERT(fseek(f, 0, SEEK_SET) == 0);
+    size_t usz = (size_t)sz;
+    uint8_t* buf = malloc(usz > 0 ? usz : 1);
+    FUZZ_ASSERT(buf != NULL);
+    if (usz > 0) {
+        size_t nread = fread(buf, 1, usz, f);
+        FUZZ_ASSERT(nread == usz);
+    }
+    fclose(f);
+    LLVMFuzzerTestOneInput(buf, usz);
+    free(buf);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        for (int i = 1; i < argc; i++) {
+            run_file_input(argv[i]);
+        }
+        return 0;
+    }
+
+    static const char* const text_seeds[] = {
+        "",
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\nJOINT COOR\n1 0 0 SUPPORT\n2 4 0\n"
+        "MEMB INCI\n1 1 2\nMEMBER PROPERTIES\n1 AZ 1.0 IY 1e-3 IX 1e-3\n"
+        "JOINT LOADS\n2 FORCE Z -10\nSOLVE\n",
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\nJOINT COOR\n"
+        "1 0 0 SUPPORT\n2 3 0\n3 3 3\nMEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 IY 1e-3 IX 2e-3\n"
+        "MEMBER LOADS\n1 FORCE Z LINEAR 0 -5\n2 FORCE Z UNIFORM -2 0.5 2.5\nSOLVE\n",
+        "TYPE PLANE FRAME\nSOLVE\n",
+        "JOINT COOR\n1 0 0 SUPPORT\n1 1 0\n",
+        "MEMBER LOADS\n1 THRU\n",
+        "CONSTANTS E 1e308 POISSON -1.0\n",
+        ("JOINT COOR\n1 0 0 SUPPORT\n2 4 0\nMEMB INCI\n1 1 2\n"
+         "MEMBER PROPERTIES\n1 IY 1e308 IX 1e308\nJOINT LOADS\n2 FORCE Z -1e308\nSOLVE\n")
+    };
+    for (size_t i = 0; i < sizeof(text_seeds) / sizeof(text_seeds[0]); i++) {
+        LLVMFuzzerTestOneInput((const uint8_t*)text_seeds[i], strlen(text_seeds[i]));
+    }
+
+    static const uint8_t bin_seed1[] = {
+        0x01, 0x00, 0x10, 0x01, 0x01, 0x00, 0x10, 0x03, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x03, 0x02, 0x05, 0x00, 0x00, 0x00, 0x07, 0x01, 0x01, 0x02, 0x01,
+        0x01, 0x01, 0x0b, 0x02, 0x02, 0x9c, 0x0f
+    };
+    static const uint8_t bin_seed2[] = {
+        0x05, 0x02, 0x00, 0x03, 0x01, 0x00, 0x00, 0x01, 0x02, 0x0d, 0x01, 0x02,
+        0x00, 0x05, 0x01, 0x01, 0x01, 0x0f, 0x06, 0x00, 0x0f, 0x0c, 0x00, 0x0f
+    };
+    LLVMFuzzerTestOneInput(bin_seed1, sizeof(bin_seed1));
+    LLVMFuzzerTestOneInput(bin_seed2, sizeof(bin_seed2));
+
+    printf("fuzz_stress_smoke passed.\n");
+    return 0;
+}
+#endif
