@@ -280,6 +280,51 @@ int stress_load_dat(StressModel* model, const char* filename) {
 }
 
 static int solve_system(double* K, double* F, size_t n, double* U) {
+    if (n == 0) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(F[i])) return -1;
+        for (size_t j = 0; j < n; j++) {
+            if (!isfinite(K[i * n + j])) return -1;
+        }
+    }
+
+    double* scale = malloc(n * sizeof(double));
+    if (!scale) return -1;
+
+    for (size_t i = 0; i < n; i++) {
+        double d = K[i * n + i];
+        if (d > 0.0) {
+            scale[i] = sqrt(d);
+        } else {
+            double row_max = 0.0;
+            for (size_t j = 0; j < n; j++) {
+                double v = fabs(K[i * n + j]);
+                if (v > row_max) row_max = v;
+            }
+            if (row_max == 0.0) {
+                free(scale);
+                return -1;
+            }
+            scale[i] = sqrt(row_max);
+        }
+    }
+
+    double max_scaled = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        F[i] /= scale[i];
+        for (size_t j = 0; j < n; j++) {
+            double v = K[i * n + j] / (scale[i] * scale[j]);
+            K[i * n + j] = v;
+            double av = fabs(v);
+            if (av > max_scaled) max_scaled = av;
+        }
+    }
+    if (!isfinite(max_scaled) || max_scaled == 0.0) {
+        free(scale);
+        return -1;
+    }
+    double tol = 1e-12 * max_scaled;
+
     // Gaussian Elimination with Partial Pivoting
     for (size_t i = 0; i < n; i++) {
         // Pivot
@@ -287,7 +332,9 @@ static int solve_system(double* K, double* F, size_t n, double* U) {
         for (size_t j = i + 1; j < n; j++) {
             if (fabs(K[j * n + i]) > fabs(K[pivot * n + i])) pivot = j;
         }
-        if (fabs(K[pivot * n + i]) <= 1e-12 || isnan(K[pivot * n + i])) {
+        double piv = K[pivot * n + i];
+        if (!isfinite(piv) || fabs(piv) <= tol) {
+            free(scale);
             return -1;
         }
         // Swap rows
@@ -318,11 +365,21 @@ static int solve_system(double* K, double* F, size_t n, double* U) {
         for (size_t j = idx + 1; j < n; j++) {
             sum += K[idx * n + j] * U[j];
         }
-        if (fabs(K[idx * n + idx]) <= 1e-12 || isnan(K[idx * n + idx])) {
+        double diag = K[idx * n + idx];
+        if (!isfinite(diag) || fabs(diag) <= tol) {
+            free(scale);
             return -1;
         }
-        U[idx] = (F[idx] - sum) / K[idx * n + idx];
+        U[idx] = (F[idx] - sum) / diag;
     }
+    for (size_t i = 0; i < n; i++) {
+        U[i] /= scale[i];
+        if (!isfinite(U[i])) {
+            free(scale);
+            return -1;
+        }
+    }
+    free(scale);
     return 0;
 }
 
@@ -337,6 +394,9 @@ int stress_solve(StressModel* model) {
     if (!model) return -1;
     invalidate_results(model);
     if (model->num_joints <= 0) return -1;
+    if (!isfinite(model->E) || model->E <= 0.0 || !isfinite(model->G) || model->G < 0.0) {
+        return -1;
+    }
 
     int n = model->num_joints;
     size_t dofs = (size_t)n * 3;
@@ -362,7 +422,9 @@ int stress_solve(StressModel* model) {
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
         double L = sqrt(dx*dx + dy*dy);
-        if (L <= 1e-12) {
+        if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
+            !isfinite(L) || L <= 1e-12 || !isfinite(m.iy) || m.iy < 0.0 ||
+            !isfinite(m.ix) || m.ix < 0.0) {
             free(K); free(F);
             return -1;
         }
@@ -431,7 +493,9 @@ int stress_solve(StressModel* model) {
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
         double L = sqrt(dx*dx + dy*dy);
-        if (L <= 1e-12) {
+        if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
+            !isfinite(L) || L <= 1e-12 || !isfinite(m->iy) || m->iy < 0.0 ||
+            !isfinite(m->ix) || m->ix < 0.0) {
             free(K); free(F);
             return -1;
         }

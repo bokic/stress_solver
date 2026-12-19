@@ -446,6 +446,78 @@ static void test_cli_exit_codes(void) {
 }
 #endif
 
+static void test_numerical_scaling_and_nonfinite(void) {
+    // 1. Compliant/tiny-scale valid cantilever (12*E*I/L^3 = 1.2e-18 << 1e-12)
+    StressModel* tiny = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 1.0e-8\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 10.0 0.0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AZ 1.0 IY 1.0e-8 IX 1.0e-8\n"
+        "JOINT LOADS\n"
+        "2 FORCE Z -1.0e-15\n"
+        "SOLVE\n");
+    CHECK(stress_solve(tiny) == 0);
+    double expected_tiny = -1.0e-15 * 1000.0 / (3.0 * 1.0e-8 * 1.0e-8);
+    CHECK(fabs(stress_model_get_displacements(tiny)[3] - expected_tiny) <=
+          1e-6 * fabs(expected_tiny));
+    stress_free(tiny);
+
+    // 2. High-stiffness singular torsional mechanism on inclined collinear bars
+    StressModel* mech = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 2.1e14 POISSON 0.3\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 0.8 0.6\n"
+        "3 1.6 1.2 SUPPORT\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "2 2 3\n"
+        "MEMBER PROPERTIES\n"
+        "1 THRU 2 AZ 1.0 IY 1.0e-2 IX 1.0e-2\n"
+        "JOINT RELEASES\n"
+        "1 MOMENT X\n"
+        "1 MOMENT Y\n"
+        "3 MOMENT X\n"
+        "3 MOMENT Y\n"
+        "JOINT LOADS\n"
+        "2 FORCE Z -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(mech) == -1);
+    stress_free(mech);
+
+    // 3. Non-finite G (POISSON -1.0 -> G = inf) and non-positive E
+    StressModel* inf_g = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 2.0e7 POISSON -1.0\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 4.0 0.0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "SOLVE\n");
+    CHECK(stress_solve(inf_g) == -1);
+    stress_free(inf_g);
+
+    StressModel* bad_e = stress_create();
+    CHECK(bad_e != NULL);
+    CHECK(stress_model_add_joint(bad_e, 1, 0.0, 0.0, 1, NULL) == 0);
+    CHECK(stress_model_add_joint(bad_e, 2, 4.0, 0.0, 0, NULL) == 0);
+    CHECK(stress_model_add_member(bad_e, 1, 1, 2, 1.0, 1.0e-3, 1.0e-3) == 0);
+    CHECK(stress_model_set_E(bad_e, 0.0) == 0);
+    CHECK(stress_solve(bad_e) == -1);
+    CHECK(stress_model_set_E(bad_e, -2.0e7) == 0);
+    CHECK(stress_solve(bad_e) == -1);
+    stress_free(bad_e);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -453,6 +525,7 @@ int main(void) {
     test_member_loads_thru_bounded();
     test_getters_and_dynamic_growth();
     test_error_cases();
+    test_numerical_scaling_and_nonfinite();
     test_mutators_from_scratch();
 #ifdef STRESS_CLI_PATH
     test_cli_exit_codes();
