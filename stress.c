@@ -4,6 +4,8 @@
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
+#include <limits.h>
+#include <stdint.h>
 
 #define MAX_LINE 256
 
@@ -63,13 +65,13 @@ StressModel* stress_create(void) {
     StressModel* model = calloc(1, sizeof(StressModel));
     if (!model) return NULL;
     model->max_joints = 100;
-    model->joints = calloc(model->max_joints, sizeof(Joint));
+    model->joints = calloc((size_t)model->max_joints, sizeof(Joint));
     model->max_members = 200;
-    model->members = calloc(model->max_members, sizeof(Member));
+    model->members = calloc((size_t)model->max_members, sizeof(Member));
     model->max_joint_loads = 100;
-    model->joint_loads = calloc(model->max_joint_loads, sizeof(JointLoad));
+    model->joint_loads = calloc((size_t)model->max_joint_loads, sizeof(JointLoad));
     model->max_member_loads = 200;
-    model->member_loads = calloc(model->max_member_loads, sizeof(MemberLoad));
+    model->member_loads = calloc((size_t)model->max_member_loads, sizeof(MemberLoad));
     if (!model->joints || !model->members || !model->joint_loads || !model->member_loads) {
         stress_free(model);
         return NULL;
@@ -78,9 +80,16 @@ StressModel* stress_create(void) {
 }
 
 static int ensure_capacity(void** arr, int* cap, int count, size_t elem_size) {
+    if (count < 0 || *cap < 0 || elem_size == 0 || count == INT_MAX) return -1;
     if (count < *cap) return 0;
-    int new_cap = (*cap > 0) ? (*cap * 2) : 16;
+    int new_cap;
+    if (*cap > 0) {
+        new_cap = (*cap > INT_MAX / 2) ? INT_MAX : (*cap * 2);
+    } else {
+        new_cap = 16;
+    }
     if (new_cap <= count) new_cap = count + 1;
+    if ((size_t)new_cap > SIZE_MAX / elem_size) return -1;
     void* tmp = realloc(*arr, (size_t)new_cap * elem_size);
     if (!tmp) return -1;
     *arr = tmp;
@@ -730,7 +739,9 @@ int stress_solve(StressModel* model) {
     }
 
     int n = model->num_joints;
+    if ((size_t)n > SIZE_MAX / 3) return -1;
     size_t dofs = (size_t)n * 3;
+    if (dofs > SIZE_MAX / dofs) return -1;
     double* K = calloc(dofs * dofs, sizeof(double));
     double* F = calloc(dofs, sizeof(double));
     if (!K || !F) {
@@ -787,7 +798,9 @@ int stress_solve(StressModel* model) {
         double kg[6][6] = {0};
         for(int r=0; r<6; r++) for(int col=0; col<6; col++) for(int k=0; k<6; k++) kg[r][col] += T[k][r] * temp[k][col];
 
-        int dof_idx[] = {idx1*3, idx1*3+1, idx1*3+2, idx2*3, idx2*3+1, idx2*3+2};
+        size_t s_idx1 = (size_t)idx1;
+        size_t s_idx2 = (size_t)idx2;
+        size_t dof_idx[] = {s_idx1*3, s_idx1*3+1, s_idx1*3+2, s_idx2*3, s_idx2*3+1, s_idx2*3+2};
         for(int r=0; r<6; r++) for(int col=0; col<6; col++) K[dof_idx[r]*dofs + dof_idx[col]] += kg[r][col];
     }
 
@@ -890,25 +903,26 @@ int stress_solve(StressModel* model) {
     }
 
     // Boundary Conditions & Solution
-    int* free_dofs = malloc(dofs * sizeof(int));
+    size_t* free_dofs = malloc(dofs * sizeof(size_t));
     if (!free_dofs) {
         free(K); free(F);
         return -1;
     }
     size_t num_free = 0;
     for (int i = 0; i < n; i++) {
+        size_t base_dof = (size_t)i * 3;
         if (!model->joints[i].is_support) {
-            free_dofs[num_free++] = i*3;
-            free_dofs[num_free++] = i*3+1;
-            free_dofs[num_free++] = i*3+2;
+            free_dofs[num_free++] = base_dof;
+            free_dofs[num_free++] = base_dof + 1;
+            free_dofs[num_free++] = base_dof + 2;
         } else {
-            if (strstr(model->joints[i].releases, "FZ")) free_dofs[num_free++] = i*3;
-            if (strstr(model->joints[i].releases, "MX")) free_dofs[num_free++] = i*3+1;
-            if (strstr(model->joints[i].releases, "MY")) free_dofs[num_free++] = i*3+2;
+            if (strstr(model->joints[i].releases, "FZ")) free_dofs[num_free++] = base_dof;
+            if (strstr(model->joints[i].releases, "MX")) free_dofs[num_free++] = base_dof + 1;
+            if (strstr(model->joints[i].releases, "MY")) free_dofs[num_free++] = base_dof + 2;
         }
     }
 
-    if (num_free == 0) {
+    if (num_free == 0 || num_free > SIZE_MAX / num_free) {
         free(K); free(F); free(free_dofs);
         return -1;
     }
