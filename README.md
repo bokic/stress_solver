@@ -47,6 +47,37 @@ make
 ./build/stress path/to/input.dat
 ```
 
+## Installing & Using the Library
+
+### Installing
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build build
+cmake --install build
+```
+
+Pass `-DBUILD_SHARED_LIBS=OFF` to build and install a static library (`libstress.a`) instead of a shared library.
+
+### CMake (`find_package` or `add_subdirectory`)
+
+```cmake
+find_package(StressSolver 1.0 REQUIRED CONFIG)
+target_link_libraries(my_app PRIVATE StressSolver::stress)
+```
+
+Or embed the repository directly via `add_subdirectory(stress_solver)` and link `StressSolver::stress`.
+
+### `pkg-config`
+
+```bash
+# Shared library
+cc my_app.c $(pkg-config --cflags --libs stress) -o my_app
+
+# Static library
+cc my_app.c $(pkg-config --cflags --libs --static stress) -o my_app
+```
+
 ## Input File Format
 
 The solver parses `.DAT` files used by the legacy CIVILSOFT STRESS Plus software. These files are text-based and define:

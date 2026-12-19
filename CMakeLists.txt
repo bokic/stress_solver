@@ -5,7 +5,15 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(STRESS_IS_TOP_LEVEL ON)
+else()
+    set(STRESS_IS_TOP_LEVEL OFF)
+endif()
+
 option(BUILD_SHARED_LIBS "Build stress library as a shared library" ON)
+option(STRESS_BUILD_CLI "Build stress command-line executable" ${STRESS_IS_TOP_LEVEL})
+option(STRESS_BUILD_TESTS "Build stress test suite" ${STRESS_IS_TOP_LEVEL})
 option(STRESS_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(STRESS_ENABLE_FUZZER "Build libFuzzer target (requires Clang)" OFF)
 
@@ -22,9 +30,11 @@ endif()
 
 find_library(MATH_LIBRARY m)
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 # Create library
 add_library(stress_lib stress.c)
+add_library(StressSolver::stress ALIAS stress_lib)
 target_include_directories(stress_lib PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -34,6 +44,7 @@ if(MATH_LIBRARY)
 endif()
 set_target_properties(stress_lib PROPERTIES
     OUTPUT_NAME stress
+    EXPORT_NAME stress
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
     C_VISIBILITY_PRESET hidden
@@ -46,32 +57,95 @@ else()
 endif()
 
 # Create executable
-add_executable(stress main.c)
-target_link_libraries(stress PRIVATE stress_lib)
+if(STRESS_BUILD_CLI)
+    add_executable(stress main.c)
+    target_link_libraries(stress PRIVATE stress_lib)
+    install(TARGETS stress
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
-# Installation options
-install(TARGETS stress_lib stress
+# CMake package config & installation
+set(STRESS_CMAKE_CONFIG_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/StressSolver")
+
+install(TARGETS stress_lib
+        EXPORT StressSolverTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES stress.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
-enable_testing()
-add_executable(test_stress tests/test_stress.c)
-target_link_libraries(test_stress PRIVATE stress_lib)
-if(MATH_LIBRARY)
-    target_link_libraries(test_stress PRIVATE ${MATH_LIBRARY})
-endif()
-target_compile_definitions(test_stress PRIVATE STRESS_CLI_PATH="$<TARGET_FILE:stress>")
-add_dependencies(test_stress stress)
-add_test(NAME test_stress COMMAND test_stress)
+install(EXPORT StressSolverTargets
+        FILE StressSolverTargets.cmake
+        NAMESPACE StressSolver::
+        DESTINATION ${STRESS_CMAKE_CONFIG_DIR})
 
-add_executable(fuzz_stress_smoke tests/fuzz_stress.c)
-target_link_libraries(fuzz_stress_smoke PRIVATE stress_lib)
-if(MATH_LIBRARY)
-    target_link_libraries(fuzz_stress_smoke PRIVATE ${MATH_LIBRARY})
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StressSolverConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfig.cmake"
+    INSTALL_DESTINATION "${STRESS_CMAKE_CONFIG_DIR}"
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfigVersion.cmake"
+    DESTINATION "${STRESS_CMAKE_CONFIG_DIR}"
+)
+
+# pkg-config file
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(STRESS_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+    set(STRESS_PC_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
 endif()
-add_test(NAME fuzz_stress_smoke COMMAND fuzz_stress_smoke)
+if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(STRESS_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else()
+    set(STRESS_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+if(MATH_LIBRARY)
+    set(STRESS_PC_LIBS_PRIVATE "-lm")
+else()
+    set(STRESS_PC_LIBS_PRIVATE "")
+endif()
+if(BUILD_SHARED_LIBS)
+    set(STRESS_PC_EXTRA_CFLAGS "")
+else()
+    set(STRESS_PC_EXTRA_CFLAGS " -DSTRESS_STATIC")
+endif()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stress.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/stress.pc"
+    @ONLY
+)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/stress.pc"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+
+if(STRESS_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_stress tests/test_stress.c)
+    target_link_libraries(test_stress PRIVATE stress_lib)
+    if(MATH_LIBRARY)
+        target_link_libraries(test_stress PRIVATE ${MATH_LIBRARY})
+    endif()
+    if(STRESS_BUILD_CLI)
+        target_compile_definitions(test_stress PRIVATE STRESS_CLI_PATH="$<TARGET_FILE:stress>")
+        add_dependencies(test_stress stress)
+    endif()
+    add_test(NAME test_stress COMMAND test_stress)
+
+    add_executable(fuzz_stress_smoke tests/fuzz_stress.c)
+    target_link_libraries(fuzz_stress_smoke PRIVATE stress_lib)
+    if(MATH_LIBRARY)
+        target_link_libraries(fuzz_stress_smoke PRIVATE ${MATH_LIBRARY})
+    endif()
+    add_test(NAME fuzz_stress_smoke COMMAND fuzz_stress_smoke)
+endif()
 
 if(STRESS_ENABLE_FUZZER)
     if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
