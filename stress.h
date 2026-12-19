@@ -32,6 +32,7 @@ double stress_member_get_ix(const Member* member);
 
 /* JointLoad getters */
 int stress_joint_load_get_jid(const JointLoad* load);
+char stress_joint_load_get_type(const JointLoad* load);
 char stress_joint_load_get_axis(const JointLoad* load);
 double stress_joint_load_get_magnitude(const JointLoad* load);
 

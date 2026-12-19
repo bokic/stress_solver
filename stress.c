@@ -22,6 +22,7 @@ struct Member {
 
 struct JointLoad {
     int jid;
+    char type; // 'F' for FORCE, 'M' for MOMENT
     char axis; // 'Z', 'X', 'Y'
     double magnitude;
 };
@@ -214,16 +215,21 @@ int stress_load_dat(StressModel* model, const char* filename) {
         } else if (strcmp(section, "JLOAD") == 0) {
             JointLoad jl = {0};
             char axis_str[8] = "";
-            if (sscanf(line, "%d FORCE %7s %lf", &jl.jid, axis_str, &jl.magnitude) == 3 ||
-                sscanf(line, "%d MOMENT %7s %lf", &jl.jid, axis_str, &jl.magnitude) == 3) {
-                jl.axis = (char)toupper((unsigned char)axis_str[0]);
-                if (ensure_capacity((void**)&model->joint_loads, &model->max_joint_loads,
-                                    model->num_joint_loads, sizeof(JointLoad)) != 0) {
-                    fclose(f);
-                    return -1;
-                }
-                model->joint_loads[model->num_joint_loads++] = jl;
+            if (sscanf(line, "%d FORCE %7s %lf", &jl.jid, axis_str, &jl.magnitude) == 3) {
+                jl.type = 'F';
+            } else if (sscanf(line, "%d MOMENT %7s %lf", &jl.jid, axis_str, &jl.magnitude) == 3) {
+                jl.type = 'M';
+            } else {
+                continue;
             }
+            if (axis_str[1] != '\0') continue;
+            jl.axis = (char)toupper((unsigned char)axis_str[0]);
+            if (ensure_capacity((void**)&model->joint_loads, &model->max_joint_loads,
+                                model->num_joint_loads, sizeof(JointLoad)) != 0) {
+                fclose(f);
+                return -1;
+            }
+            model->joint_loads[model->num_joint_loads++] = jl;
         } else if (strcmp(section, "MLOAD") == 0) {
             int start = 0, end = 0;
             if (strstr(line, "THRU")) {
@@ -399,10 +405,15 @@ int stress_solve(StressModel* model) {
             free(K); free(F);
             return -1;
         }
+        char type = model->joint_loads[i].type;
         char axis = model->joint_loads[i].axis;
-        if (axis == 'Z') F[idx*3] += model->joint_loads[i].magnitude;
-        else if (axis == 'X') F[idx*3+1] += model->joint_loads[i].magnitude;
-        else if (axis == 'Y') F[idx*3+2] += model->joint_loads[i].magnitude;
+        if (type == 'F' && axis == 'Z') F[idx*3] += model->joint_loads[i].magnitude;
+        else if (type == 'M' && axis == 'X') F[idx*3+1] += model->joint_loads[i].magnitude;
+        else if (type == 'M' && axis == 'Y') F[idx*3+2] += model->joint_loads[i].magnitude;
+        else {
+            free(K); free(F);
+            return -1;
+        }
     }
     for (int i = 0; i < model->num_member_loads; i++) {
         MemberLoad ml = model->member_loads[i];
@@ -547,6 +558,7 @@ double stress_member_get_ix(const Member* member) { return member ? member->ix :
 
 /* JointLoad getters */
 int stress_joint_load_get_jid(const JointLoad* load) { return load ? load->jid : 0; }
+char stress_joint_load_get_type(const JointLoad* load) { return load ? load->type : '\0'; }
 char stress_joint_load_get_axis(const JointLoad* load) { return load ? load->axis : '\0'; }
 double stress_joint_load_get_magnitude(const JointLoad* load) { return load ? load->magnitude : 0.0; }
 
@@ -641,7 +653,9 @@ static Member make_member(int id, int j1_id, int j2_id, double az, double iy, do
 }
 
 static JointLoad make_joint_load(int jid, char axis, double magnitude) {
-    return (JointLoad){.jid = jid, .axis = (char)toupper((unsigned char)axis), .magnitude = magnitude};
+    char upper_axis = (char)toupper((unsigned char)axis);
+    char type = (upper_axis == 'Z') ? 'F' : 'M';
+    return (JointLoad){.jid = jid, .type = type, .axis = upper_axis, .magnitude = magnitude};
 }
 
 static MemberLoad make_member_load(int mid, char axis, char type, const double vals[4]) {
@@ -755,7 +769,9 @@ int stress_model_add_joint_load(StressModel* model, int jid, char axis, double m
 int stress_model_insert_joint_load(StressModel* model, int index, int jid, char axis,
                                    double magnitude) {
     if (!model) return -1;
-    JointLoad jl = make_joint_load(jid, axis, magnitude);
+    char upper_axis = (char)toupper((unsigned char)axis);
+    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
+    JointLoad jl = make_joint_load(jid, upper_axis, magnitude);
     if (insert_item((void**)&model->joint_loads, &model->num_joint_loads,
                     &model->max_joint_loads, index, &jl, sizeof(JointLoad)) != 0) {
         return -1;
@@ -767,7 +783,9 @@ int stress_model_insert_joint_load(StressModel* model, int index, int jid, char 
 int stress_model_update_joint_load(StressModel* model, int index, int jid, char axis,
                                    double magnitude) {
     if (!model || index < 0 || index >= model->num_joint_loads) return -1;
-    model->joint_loads[index] = make_joint_load(jid, axis, magnitude);
+    char upper_axis = (char)toupper((unsigned char)axis);
+    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
+    model->joint_loads[index] = make_joint_load(jid, upper_axis, magnitude);
     invalidate_results(model);
     return 0;
 }

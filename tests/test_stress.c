@@ -157,6 +157,7 @@ static void test_getters_and_dynamic_growth(void) {
 
     const JointLoad* jl = stress_model_get_joint_load(m, 0);
     CHECK(stress_joint_load_get_jid(jl) == 120);
+    CHECK(stress_joint_load_get_type(jl) == 'F');
     CHECK(stress_joint_load_get_axis(jl) == 'Z');
     CHECK(approx(stress_joint_load_get_magnitude(jl), -1.0, 1e-9));
 
@@ -200,6 +201,32 @@ static void test_error_cases(void) {
         "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0 IX 1.0\nSOLVE\n");
     CHECK(stress_solve(mj) == -1);
     stress_free(mj);
+
+    // Invalid plane-grid joint load combinations (FORCE X/Y, MOMENT Z)
+    const char* bad_jloads[] = {
+        "2 FORCE X 10.0\n",
+        "2 FORCE Y 10.0\n",
+        "2 MOMENT Z 10.0\n"
+    };
+    for (size_t i = 0; i < sizeof(bad_jloads) / sizeof(bad_jloads[0]); i++) {
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+                 "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+                 "MEMB INCI\n1 1 2\n"
+                 "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+                 "JOINT LOADS\n%sSOLVE\n",
+                 bad_jloads[i]);
+        StressModel* bj = load_from_string(buf);
+        CHECK(stress_solve(bj) == -1);
+        stress_free(bj);
+    }
+
+    // Invalid axis in mutator
+    StressModel* inv_ax = stress_create();
+    CHECK(inv_ax != NULL);
+    CHECK(stress_model_add_joint_load(inv_ax, 1, 'W', 1.0) == -1);
+    stress_free(inv_ax);
 }
 
 static void test_mutators_from_scratch(void) {
@@ -333,6 +360,8 @@ static void test_l_grid_bending_torsion_and_moments(void) {
         "SOLVE\n");
 
     CHECK(stress_solve(mc) == 0);
+    CHECK(stress_joint_load_get_type(stress_model_get_joint_load(mc, 0)) == 'F');
+    CHECK(stress_joint_load_get_type(stress_model_get_joint_load(mc, 1)) == 'M');
     E = stress_model_get_E(mc);
     disp = stress_model_get_displacements(mc);
     react = stress_model_get_reactions(mc);
