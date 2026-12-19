@@ -59,6 +59,7 @@ struct StressModel {
 
     double* displacements; // Array of 3*num_joints
     double* reactions;     // Array of 3*num_joints
+    double* member_forces; // Array of 6*num_members: [Fz1, Mx1, My1, Fz2, Mx2, My2]
 };
 
 StressModel* stress_create(void) {
@@ -155,6 +156,8 @@ static void invalidate_results(StressModel* model) {
     model->displacements = NULL;
     free(model->reactions);
     model->reactions = NULL;
+    free(model->member_forces);
+    model->member_forces = NULL;
 }
 
 static void reset_model(StressModel* model) {
@@ -757,6 +760,51 @@ static void compute_distributed_fef(double L, double phi, double wa, double wb,
     }
 }
 
+static int compute_member_load_fef(const MemberLoad* ml, double L, double phi,
+                                   double fef_l[6]) {
+    for (int i = 0; i < 6; i++) fef_l[i] = 0.0;
+    if (ml->axis != 'Z') return -1;
+    if (ml->type == 'U') {
+        double w = ml->vals[0];
+        double a = 0.0, b = L;
+        if (ml->num_vals >= 3 && !(ml->vals[1] == 0.0 && ml->vals[2] == 0.0)) {
+            a = ml->vals[1];
+            b = ml->vals[2];
+        }
+        if (!isfinite(w) || !isfinite(a) || !isfinite(b) || a < 0.0 || b > L || a >= b) {
+            return -1;
+        }
+        compute_distributed_fef(L, phi, w, w, a, b, fef_l);
+    } else if (ml->type == 'L') {
+        double wa = ml->vals[0], wb = ml->vals[1];
+        double a = 0.0, b = L;
+        if (ml->num_vals >= 4 && !(ml->vals[2] == 0.0 && ml->vals[3] == 0.0)) {
+            a = ml->vals[2];
+            b = ml->vals[3];
+        }
+        if (!isfinite(wa) || !isfinite(wb) || !isfinite(a) || !isfinite(b) ||
+            a < 0.0 || b > L || a >= b) {
+            return -1;
+        }
+        compute_distributed_fef(L, phi, wa, wb, a, b, fef_l);
+    } else if (ml->type == 'C') {
+        double p = ml->vals[0];
+        double a = (ml->num_vals == 1) ? (L / 2.0) : ml->vals[1];
+        if (!isfinite(p) || !isfinite(a) || a < 0.0 || a > L) {
+            return -1;
+        }
+        double n_shape[4];
+        timoshenko_shape_funcs(L, phi, a / L, n_shape);
+        fef_l[0] = p * n_shape[0];
+        fef_l[2] = p * n_shape[1];
+        fef_l[3] = p * n_shape[2];
+        fef_l[5] = p * n_shape[3];
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
 static int find_joint_index(const StressModel* model, int jid) {
     for (int j = 0; j < model->num_joints; j++) {
         if (model->joints[j].id == jid) return j;
@@ -876,46 +924,8 @@ int stress_solve(StressModel* model) {
         double c = dx / L;
         double s = dy / L;
         double phi = (m->az > 0.0) ? (12.0 * model->E * m->iy / (model->G * m->az * L * L)) : 0.0;
-        double fef_l[6] = {0};
-        if (ml.type == 'U') {
-            double w = ml.vals[0];
-            double a = 0.0, b = L;
-            if (ml.num_vals >= 3 && !(ml.vals[1] == 0.0 && ml.vals[2] == 0.0)) {
-                a = ml.vals[1];
-                b = ml.vals[2];
-            }
-            if (!isfinite(w) || !isfinite(a) || !isfinite(b) || a < 0.0 || b > L || a >= b) {
-                free(K); free(F);
-                return -1;
-            }
-            compute_distributed_fef(L, phi, w, w, a, b, fef_l);
-        } else if (ml.type == 'L') {
-            double wa = ml.vals[0], wb = ml.vals[1];
-            double a = 0.0, b = L;
-            if (ml.num_vals >= 4 && !(ml.vals[2] == 0.0 && ml.vals[3] == 0.0)) {
-                a = ml.vals[2];
-                b = ml.vals[3];
-            }
-            if (!isfinite(wa) || !isfinite(wb) || !isfinite(a) || !isfinite(b) ||
-                a < 0.0 || b > L || a >= b) {
-                free(K); free(F);
-                return -1;
-            }
-            compute_distributed_fef(L, phi, wa, wb, a, b, fef_l);
-        } else if (ml.type == 'C') {
-            double p = ml.vals[0];
-            double a = (ml.num_vals == 1) ? (L / 2.0) : ml.vals[1];
-            if (!isfinite(p) || !isfinite(a) || a < 0.0 || a > L) {
-                free(K); free(F);
-                return -1;
-            }
-            double n_shape[4];
-            timoshenko_shape_funcs(L, phi, a / L, n_shape);
-            fef_l[0] = p * n_shape[0];
-            fef_l[2] = p * n_shape[1];
-            fef_l[3] = p * n_shape[2];
-            fef_l[5] = p * n_shape[3];
-        } else {
+        double fef_l[6];
+        if (compute_member_load_fef(&ml, L, phi, fef_l) != 0) {
             free(K); free(F);
             return -1;
         }
@@ -986,6 +996,70 @@ int stress_solve(StressModel* model) {
         model->reactions[r] = r_sum - F[r];
     }
 
+    if (model->num_members > 0) {
+        if ((size_t)model->num_members > SIZE_MAX / 6) {
+            invalidate_results(model);
+            free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+            return -1;
+        }
+        model->member_forces = calloc((size_t)model->num_members * 6, sizeof(double));
+        if (!model->member_forces) {
+            invalidate_results(model);
+            free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+            return -1;
+        }
+        for (int i = 0; i < model->num_members; i++) {
+            Member m = model->members[i];
+            int idx1 = find_joint_index(model, m.j1_id);
+            int idx2 = find_joint_index(model, m.j2_id);
+            const Joint* j1 = &model->joints[idx1];
+            const Joint* j2 = &model->joints[idx2];
+            double dx = j2->x - j1->x;
+            double dy = j2->y - j1->y;
+            double L = sqrt(dx * dx + dy * dy);
+            double c = dx / L;
+            double s = dy / L;
+            double phi = (m.az > 0.0) ? (12.0 * model->E * m.iy / (model->G * m.az * L * L)) : 0.0;
+
+            double kl[6][6];
+            build_member_local_stiffness(model->E, model->G, m.az, m.iy, m.ix, L, kl);
+
+            double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
+            double u_g[6] = {
+                model->displacements[(size_t)idx1 * 3],
+                model->displacements[(size_t)idx1 * 3 + 1],
+                model->displacements[(size_t)idx1 * 3 + 2],
+                model->displacements[(size_t)idx2 * 3],
+                model->displacements[(size_t)idx2 * 3 + 1],
+                model->displacements[(size_t)idx2 * 3 + 2]
+            };
+            double u_l[6] = {0};
+            for (int r = 0; r < 3; r++) {
+                for (int col = 0; col < 3; col++) {
+                    u_l[r] += Tn[r][col] * u_g[col];
+                    u_l[r + 3] += Tn[r][col] * u_g[col + 3];
+                }
+            }
+            double f_l[6] = {0};
+            for (int r = 0; r < 6; r++) {
+                for (int col = 0; col < 6; col++) {
+                    f_l[r] += kl[r][col] * u_l[col];
+                }
+            }
+            for (int j = 0; j < model->num_member_loads; j++) {
+                if (model->member_loads[j].mid == m.id) {
+                    double fef_l[6];
+                    if (compute_member_load_fef(&model->member_loads[j], L, phi, fef_l) == 0) {
+                        for (int k = 0; k < 6; k++) f_l[k] -= fef_l[k];
+                    }
+                }
+            }
+            for (int k = 0; k < 6; k++) {
+                model->member_forces[(size_t)i * 6 + (size_t)k] = f_l[k];
+            }
+        }
+    }
+
     free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
     return 0;
 }
@@ -998,6 +1072,7 @@ void stress_free(StressModel* model) {
     free(model->member_loads);
     free(model->displacements);
     free(model->reactions);
+    free(model->member_forces);
     free(model);
 }
 
@@ -1066,6 +1141,9 @@ const double* stress_model_get_displacements(const StressModel* model) {
 }
 const double* stress_model_get_reactions(const StressModel* model) {
     return model ? model->reactions : NULL;
+}
+const double* stress_model_get_member_forces(const StressModel* model) {
+    return model ? model->member_forces : NULL;
 }
 
 /* Generic array mutator helpers */

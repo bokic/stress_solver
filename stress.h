@@ -65,6 +65,7 @@ const char* stress_model_get_type(const StressModel* model);
 
 const double* stress_model_get_displacements(const StressModel* model);
 const double* stress_model_get_reactions(const StressModel* model);
+const double* stress_model_get_member_forces(const StressModel* model);
 
 /* StressModel setters & item mutators (return 0 on success, -1 on error) */
 int stress_model_set_E(StressModel* model, double E);

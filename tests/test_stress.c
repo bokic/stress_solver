@@ -292,9 +292,11 @@ static void test_mutators_from_scratch(void) {
     CHECK(stress_model_get_reactions(m) != NULL);
 
     // Successful mutations must invalidate cached results until re-solved
+    CHECK(stress_model_get_member_forces(m) != NULL);
     CHECK(stress_model_set_E(m, 4.0e7) == 0);
     CHECK(stress_model_get_displacements(m) == NULL);
     CHECK(stress_model_get_reactions(m) == NULL);
+    CHECK(stress_model_get_member_forces(m) == NULL);
     CHECK(stress_solve(m) == 0);
     CHECK(stress_model_get_displacements(m) != NULL);
 
@@ -736,6 +738,59 @@ static void test_timoshenko_shear_area_az(void) {
     stress_free(zero_g);
 }
 
+static void test_member_end_forces(void) {
+    // 1. Simply-supported 2-member beam under uniform load w = -2.0 over L = 6
+    StressModel* ss = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 1.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 3.0 0.0\n3 6.0 0.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT RELEASES\n1 MOMENT Y\n3 MOMENT Y\n"
+        "MEMBER LOADS\n1 THRU 2 FORCE Z UNIFORM -2.0\nSOLVE\n");
+    CHECK(stress_model_get_member_forces(ss) == NULL);
+    CHECK(stress_solve(ss) == 0);
+    const double* mf = stress_model_get_member_forces(ss);
+    CHECK(mf != NULL);
+    // Member 1: Fz1 = +6, My1 = 0, Fz2 = 0, My2 = -9.0
+    CHECK(approx(mf[0], 6.0, 1e-5));
+    CHECK(approx(mf[2], 0.0, 1e-5));
+    CHECK(approx(mf[3], 0.0, 1e-5));
+    CHECK(approx(mf[5], -9.0, 1e-5));
+    // Member 2: Fz1 = 0, My1 = +9.0, Fz2 = +6, My2 = 0
+    CHECK(approx(mf[6], 0.0, 1e-5));
+    CHECK(approx(mf[8], 9.0, 1e-5));
+    CHECK(approx(mf[9], 6.0, 1e-5));
+    CHECK(approx(mf[11], 0.0, 1e-5));
+    stress_free(ss);
+
+    // 2. 2D L-shaped cantilever grid: member 1 carries torque +-30 and bending -30;
+    // member 2 carries zero torque and bending -30.
+    StressModel* lg = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 3.0 0.0\n3 3.0 3.0\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n"
+        "JOINT LOADS\n3 FORCE Z -10.0\nSOLVE\n");
+    CHECK(stress_solve(lg) == 0);
+    mf = stress_model_get_member_forces(lg);
+    CHECK(mf != NULL);
+    // Member 1
+    CHECK(approx(mf[0], 10.0, 1e-6));
+    CHECK(approx(mf[1], 30.0, 1e-6));
+    CHECK(approx(mf[2], -30.0, 1e-6));
+    CHECK(approx(mf[3], -10.0, 1e-6));
+    CHECK(approx(mf[4], -30.0, 1e-6));
+    CHECK(approx(mf[5], 0.0, 1e-6));
+    // Member 2
+    CHECK(approx(mf[6], 10.0, 1e-6));
+    CHECK(approx(mf[7], 0.0, 1e-6));
+    CHECK(approx(mf[8], -30.0, 1e-6));
+    CHECK(approx(mf[9], -10.0, 1e-6));
+    CHECK(approx(mf[10], 0.0, 1e-6));
+    CHECK(approx(mf[11], 0.0, 1e-6));
+    stress_free(lg);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -743,6 +798,7 @@ int main(void) {
     test_member_loads_thru_bounded();
     test_member_loads_edge_cases();
     test_timoshenko_shear_area_az();
+    test_member_end_forces();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();
     test_error_cases();
