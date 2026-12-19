@@ -256,6 +256,33 @@ static void test_mutators_from_scratch(void) {
     CHECK(approx(stress_model_get_displacements(m)[3], expected_w, 1e-9));
     CHECK(approx(stress_model_get_reactions(m)[0], 10.0, 1e-6));
 
+    // Failed out-of-bounds mutation must preserve cached results
+    CHECK(stress_model_delete_joint(m, 99) == -1);
+    CHECK(stress_model_get_displacements(m) != NULL);
+    CHECK(stress_model_get_reactions(m) != NULL);
+
+    // Successful mutations must invalidate cached results until re-solved
+    CHECK(stress_model_set_E(m, 4.0e7) == 0);
+    CHECK(stress_model_get_displacements(m) == NULL);
+    CHECK(stress_model_get_reactions(m) == NULL);
+    CHECK(stress_solve(m) == 0);
+    CHECK(stress_model_get_displacements(m) != NULL);
+
+    CHECK(stress_model_update_member(m, 0, 1, 1, 2, 1.0, 1.0e-3, 1.0e-3) == 0);
+    CHECK(stress_model_get_displacements(m) == NULL);
+    CHECK(stress_solve(m) == 0);
+
+    CHECK(stress_model_add_joint(m, 3, 8.0, 0.0, 0, NULL) == 0);
+    CHECK(stress_model_get_displacements(m) == NULL);
+    CHECK(stress_model_get_reactions(m) == NULL);
+    CHECK(stress_model_delete_joint(m, 2) == 0);
+    CHECK(stress_solve(m) == 0);
+
+    CHECK(stress_model_add_joint_load(m, 2, 'Z', -10.0) == 0);
+    CHECK(stress_model_get_displacements(m) == NULL);
+    CHECK(stress_solve(m) == 0);
+    CHECK(approx(stress_model_get_reactions(m)[0], 20.0, 1e-6));
+
     stress_free(m);
 }
 

@@ -97,10 +97,19 @@ static void trim(char* s) {
     memmove(s, p, l + 1);
 }
 
+static void invalidate_results(StressModel* model) {
+    if (!model) return;
+    free(model->displacements);
+    model->displacements = NULL;
+    free(model->reactions);
+    model->reactions = NULL;
+}
+
 int stress_load_dat(StressModel* model, const char* filename) {
     if (!model || !filename) return -1;
     FILE* f = fopen(filename, "r");
     if (!f) return -1;
+    invalidate_results(model);
 
     char line[MAX_LINE];
     char section[64] = "";
@@ -316,12 +325,9 @@ static int find_joint_index(const StressModel* model, int jid) {
 }
 
 int stress_solve(StressModel* model) {
-    if (!model || model->num_joints <= 0) return -1;
-
-    free(model->displacements);
-    model->displacements = NULL;
-    free(model->reactions);
-    model->reactions = NULL;
+    if (!model) return -1;
+    invalidate_results(model);
+    if (model->num_joints <= 0) return -1;
 
     int n = model->num_joints;
     size_t dofs = (size_t)n * 3;
@@ -650,18 +656,21 @@ static MemberLoad make_member_load(int mid, char axis, char type, const double v
 int stress_model_set_E(StressModel* model, double E) {
     if (!model) return -1;
     model->E = E;
+    invalidate_results(model);
     return 0;
 }
 
 int stress_model_set_G(StressModel* model, double G) {
     if (!model) return -1;
     model->G = G;
+    invalidate_results(model);
     return 0;
 }
 
 int stress_model_set_type(StressModel* model, const char* type) {
     if (!model || !type) return -1;
     snprintf(model->type, sizeof(model->type), "%s", type);
+    invalidate_results(model);
     return 0;
 }
 
@@ -675,20 +684,29 @@ int stress_model_insert_joint(StressModel* model, int index, int id, double x, d
                               int is_support, const char* releases) {
     if (!model) return -1;
     Joint j = make_joint(id, x, y, is_support, releases);
-    return insert_item((void**)&model->joints, &model->num_joints, &model->max_joints,
-                       index, &j, sizeof(Joint));
+    if (insert_item((void**)&model->joints, &model->num_joints, &model->max_joints,
+                    index, &j, sizeof(Joint)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_update_joint(StressModel* model, int index, int id, double x, double y,
                               int is_support, const char* releases) {
     if (!model || index < 0 || index >= model->num_joints) return -1;
     model->joints[index] = make_joint(id, x, y, is_support, releases);
+    invalidate_results(model);
     return 0;
 }
 
 int stress_model_delete_joint(StressModel* model, int index) {
     if (!model) return -1;
-    return delete_item(model->joints, &model->num_joints, index, sizeof(Joint));
+    if (delete_item(model->joints, &model->num_joints, index, sizeof(Joint)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_add_member(StressModel* model, int id, int j1_id, int j2_id,
@@ -701,20 +719,29 @@ int stress_model_insert_member(StressModel* model, int index, int id, int j1_id,
                                double az, double iy, double ix) {
     if (!model) return -1;
     Member m = make_member(id, j1_id, j2_id, az, iy, ix);
-    return insert_item((void**)&model->members, &model->num_members, &model->max_members,
-                       index, &m, sizeof(Member));
+    if (insert_item((void**)&model->members, &model->num_members, &model->max_members,
+                    index, &m, sizeof(Member)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id,
                                double az, double iy, double ix) {
     if (!model || index < 0 || index >= model->num_members) return -1;
     model->members[index] = make_member(id, j1_id, j2_id, az, iy, ix);
+    invalidate_results(model);
     return 0;
 }
 
 int stress_model_delete_member(StressModel* model, int index) {
     if (!model) return -1;
-    return delete_item(model->members, &model->num_members, index, sizeof(Member));
+    if (delete_item(model->members, &model->num_members, index, sizeof(Member)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_add_joint_load(StressModel* model, int jid, char axis, double magnitude) {
@@ -726,20 +753,29 @@ int stress_model_insert_joint_load(StressModel* model, int index, int jid, char 
                                    double magnitude) {
     if (!model) return -1;
     JointLoad jl = make_joint_load(jid, axis, magnitude);
-    return insert_item((void**)&model->joint_loads, &model->num_joint_loads,
-                       &model->max_joint_loads, index, &jl, sizeof(JointLoad));
+    if (insert_item((void**)&model->joint_loads, &model->num_joint_loads,
+                    &model->max_joint_loads, index, &jl, sizeof(JointLoad)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_update_joint_load(StressModel* model, int index, int jid, char axis,
                                    double magnitude) {
     if (!model || index < 0 || index >= model->num_joint_loads) return -1;
     model->joint_loads[index] = make_joint_load(jid, axis, magnitude);
+    invalidate_results(model);
     return 0;
 }
 
 int stress_model_delete_joint_load(StressModel* model, int index) {
     if (!model) return -1;
-    return delete_item(model->joint_loads, &model->num_joint_loads, index, sizeof(JointLoad));
+    if (delete_item(model->joint_loads, &model->num_joint_loads, index, sizeof(JointLoad)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_add_member_load(StressModel* model, int mid, char axis, char type,
@@ -752,18 +788,27 @@ int stress_model_insert_member_load(StressModel* model, int index, int mid, char
                                     char type, const double vals[4]) {
     if (!model) return -1;
     MemberLoad ml = make_member_load(mid, axis, type, vals);
-    return insert_item((void**)&model->member_loads, &model->num_member_loads,
-                       &model->max_member_loads, index, &ml, sizeof(MemberLoad));
+    if (insert_item((void**)&model->member_loads, &model->num_member_loads,
+                    &model->max_member_loads, index, &ml, sizeof(MemberLoad)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_update_member_load(StressModel* model, int index, int mid, char axis,
                                     char type, const double vals[4]) {
     if (!model || index < 0 || index >= model->num_member_loads) return -1;
     model->member_loads[index] = make_member_load(mid, axis, type, vals);
+    invalidate_results(model);
     return 0;
 }
 
 int stress_model_delete_member_load(StressModel* model, int index) {
     if (!model) return -1;
-    return delete_item(model->member_loads, &model->num_member_loads, index, sizeof(MemberLoad));
+    if (delete_item(model->member_loads, &model->num_member_loads, index, sizeof(MemberLoad)) != 0) {
+        return -1;
+    }
+    invalidate_results(model);
+    return 0;
 }
