@@ -518,11 +518,100 @@ static void test_numerical_scaling_and_nonfinite(void) {
     stress_free(bad_e);
 }
 
+static void test_member_loads_edge_cases(void) {
+    // 1. Leading '+' values on concentrated load
+    StressModel* plus = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n1 FORCE Z CONCENTRATED +10.0 +2.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(plus) == 0);
+    CHECK(approx(stress_model_get_reactions(plus)[0], -10.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(plus)[2], 20.0, 1e-6));
+    stress_free(plus);
+
+    // 2. Concentrated load explicitly at a = 0.0 (must NOT be moved to L/2)
+    StressModel* at_zero = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n1 FORCE Z CONCENTRATED -10.0 0.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(at_zero) == 0);
+    CHECK(approx(stress_model_get_displacements(at_zero)[3], 0.0, 1e-12));
+    CHECK(approx(stress_model_get_reactions(at_zero)[0], 10.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(at_zero)[2], 0.0, 1e-6));
+    stress_free(at_zero);
+
+    // 3. Partial-span UNIFORM load (1.0 to 3.0 on L=4 cantilever)
+    StressModel* part_u = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n1 FORCE Z UNIFORM -4.0 1.0 3.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(part_u) == 0);
+    CHECK(approx(stress_model_get_reactions(part_u)[0], 8.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(part_u)[2], -16.0, 1e-6));
+    stress_free(part_u);
+
+    // 4. LINEAR triangular load (0 to -6.0 over L=3 cantilever)
+    StressModel* lin = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 3.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n1 FORCE Z LINEAR 0.0 -6.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(lin) == 0);
+    double expected_lin_w = 11.0 * (-6.0) * pow(3.0, 4) / (120.0 * 2.0e7 * 1.0e-3);
+    CHECK(approx(stress_model_get_displacements(lin)[3], expected_lin_w, 1e-9));
+    CHECK(approx(stress_model_get_reactions(lin)[0], 9.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(lin)[2], -18.0, 1e-6));
+    stress_free(lin);
+
+    // 5. Error cases: unknown type, invalid axis, nonexistent member ID
+    const char* path = "/tmp/stress_test_mload_err.dat";
+    FILE* f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs("TYPE PLANE GRID\nCONSTANTS E 2.0e7\nJOINT COOR\n1 0 0 SUPPORT\n2 4 0\n"
+          "MEMB INCI\n1 1 2\nMEMBER PROPERTIES\n1 AZ 1 IY 1e-3 IX 1e-3\n"
+          "MEMBER LOADS\n1 FORCE Z BOGUS -1.0\nSOLVE\n", f);
+    fclose(f);
+    StressModel* bad_type = stress_create();
+    CHECK(stress_load_dat(bad_type, path) == -1);
+    remove(path);
+    stress_free(bad_type);
+
+    StressModel* bad_axis = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n1 FORCE X UNIFORM -1.0\nSOLVE\n");
+    CHECK(stress_solve(bad_axis) == -1);
+    stress_free(bad_axis);
+
+    StressModel* bad_mid = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n99 FORCE Z UNIFORM -1.0\nSOLVE\n");
+    CHECK(stress_solve(bad_mid) == -1);
+    stress_free(bad_mid);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
     test_simply_supported_uniform_load();
     test_member_loads_thru_bounded();
+    test_member_loads_edge_cases();
     test_getters_and_dynamic_growth();
     test_error_cases();
     test_numerical_scaling_and_nonfinite();

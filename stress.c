@@ -30,7 +30,8 @@ struct JointLoad {
 struct MemberLoad {
     int mid;
     char axis;
-    char type; // 'U' for Uniform, 'C' for Conc
+    char type; // 'U' Uniform, 'C' Concentrated, 'L' Linear
+    int num_vals;
     double vals[4];
 };
 
@@ -96,6 +97,22 @@ static void trim(char* s) {
         l--;
     }
     memmove(s, p, l + 1);
+}
+
+static int ci_eq(const char* a, const char* b) {
+    while (*a && *b) {
+        if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int parse_mload_type(const char* s, char* out_type) {
+    if (ci_eq(s, "UNIFORM") || ci_eq(s, "UNIF")) { *out_type = 'U'; return 0; }
+    if (ci_eq(s, "CONCENTRATED") || ci_eq(s, "CONC")) { *out_type = 'C'; return 0; }
+    if (ci_eq(s, "LINEAR") || ci_eq(s, "LINE")) { *out_type = 'L'; return 0; }
+    return -1;
 }
 
 static void invalidate_results(StressModel* model) {
@@ -232,11 +249,16 @@ int stress_load_dat(StressModel* model, const char* filename) {
             model->joint_loads[model->num_joint_loads++] = jl;
         } else if (strcmp(section, "MLOAD") == 0) {
             int start = 0, end = 0;
-            if (strstr(line, "THRU")) {
+            int has_thru = (strstr(line, "THRU") != NULL);
+            if (has_thru) {
                 if (sscanf(line, "%d THRU %d", &start, &end) != 2) continue;
             } else {
                 if (sscanf(line, "%d", &start) != 1) continue;
                 end = start;
+            }
+            if (start > end) {
+                fclose(f);
+                return -1;
             }
             MemberLoad ml = {0};
             char axis_str[16] = "", type_str[32] = "";
@@ -244,26 +266,76 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (f_ptr) {
                 int consumed = 0;
                 if (sscanf(f_ptr, "FORCE %15s %31s%n", axis_str, type_str, &consumed) < 2) {
-                    continue;
+                    fclose(f);
+                    return -1;
                 }
-                ml.axis = axis_str[0];
-                ml.type = (strstr(type_str, "UNIFORM")) ? 'U' : 'C';
-                
-                // Parse up to 4 values after the type string
-                char* val_ptr = f_ptr + consumed;
-                int v_idx = 0;
-                char* token = strtok(val_ptr, " \t");
-                while (token && v_idx < 4) {
-                    if (isdigit((unsigned char)token[0]) || token[0] == '-' || token[0] == '.') {
-                        ml.vals[v_idx++] = strtod(token, NULL);
-                    }
-                    token = strtok(NULL, " \t");
+                if (axis_str[1] != '\0') {
+                    fclose(f);
+                    return -1;
+                }
+                ml.axis = (char)toupper((unsigned char)axis_str[0]);
+                if (ml.axis != 'X' && ml.axis != 'Y' && ml.axis != 'Z') {
+                    fclose(f);
+                    return -1;
+                }
+                if (parse_mload_type(type_str, &ml.type) != 0) {
+                    fclose(f);
+                    return -1;
                 }
 
-                for (int i = 0; i < model->num_members; i++) {
-                    int m_id = model->members[i].id;
-                    if (m_id >= start && m_id <= end) {
-                        ml.mid = m_id;
+                // Parse up to 4 numeric values after the type string using strtod
+                const char* p = f_ptr + consumed;
+                while (*p) {
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (!*p) break;
+                    if (ml.num_vals >= 4) {
+                        fclose(f);
+                        return -1;
+                    }
+                    char* endptr = NULL;
+                    double val = strtod(p, &endptr);
+                    if (endptr == p || (*endptr != '\0' && !isspace((unsigned char)*endptr))) {
+                        fclose(f);
+                        return -1;
+                    }
+                    ml.vals[ml.num_vals++] = val;
+                    p = endptr;
+                }
+
+                int valid_count = 0;
+                if (ml.type == 'U') valid_count = (ml.num_vals == 1 || ml.num_vals == 3);
+                else if (ml.type == 'C') valid_count = (ml.num_vals == 1 || ml.num_vals == 2);
+                else if (ml.type == 'L') valid_count = (ml.num_vals == 2 || ml.num_vals == 4);
+                if (!valid_count) {
+                    fclose(f);
+                    return -1;
+                }
+
+                if (!has_thru) {
+                    ml.mid = start;
+                    if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
+                                        model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                        fclose(f);
+                        return -1;
+                    }
+                    model->member_loads[model->num_member_loads++] = ml;
+                } else {
+                    int matched = 0;
+                    for (int i = 0; i < model->num_members; i++) {
+                        int m_id = model->members[i].id;
+                        if (m_id >= start && m_id <= end) {
+                            ml.mid = m_id;
+                            if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
+                                                model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                                fclose(f);
+                                return -1;
+                            }
+                            model->member_loads[model->num_member_loads++] = ml;
+                            matched = 1;
+                        }
+                    }
+                    if (!matched) {
+                        ml.mid = start;
                         if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
                                             model->num_member_loads, sizeof(MemberLoad)) != 0) {
                             fclose(f);
@@ -383,6 +455,35 @@ static int solve_system(double* K, double* F, size_t n, double* U) {
     return 0;
 }
 
+static void compute_distributed_fef(double L, double wa, double wb,
+                                    double a, double b, double fef_l[6]) {
+    static const double gp[3] = {-0.77459666924148337704, 0.0, 0.77459666924148337704};
+    static const double gw[3] = {5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0};
+    for (int i = 0; i < 6; i++) fef_l[i] = 0.0;
+
+    double mid = 0.5 * (a + b);
+    double half = 0.5 * (b - a);
+    double span = b - a;
+    for (int k = 0; k < 3; k++) {
+        double x = mid + half * gp[k];
+        double xi = x / L;
+        double xi2 = xi * xi;
+        double xi3 = xi2 * xi;
+        double q = wa + (wb - wa) * ((x - a) / span);
+        double w_int = half * gw[k] * q;
+
+        double n1 = 1.0 - 3.0 * xi2 + 2.0 * xi3;
+        double n2 = -L * (xi - 2.0 * xi2 + xi3);
+        double n3 = 3.0 * xi2 - 2.0 * xi3;
+        double n4 = -L * (-xi2 + xi3);
+
+        fef_l[0] += w_int * n1;
+        fef_l[2] += w_int * n2;
+        fef_l[3] += w_int * n3;
+        fef_l[5] += w_int * n4;
+    }
+}
+
 static int find_joint_index(const StressModel* model, int jid) {
     for (int j = 0; j < model->num_joints; j++) {
         if (model->joints[j].id == jid) return j;
@@ -480,8 +581,16 @@ int stress_solve(StressModel* model) {
     for (int i = 0; i < model->num_member_loads; i++) {
         MemberLoad ml = model->member_loads[i];
         Member* m = NULL;
-        for(int j=0; j<model->num_members; j++) if(model->members[j].id == ml.mid) m = &model->members[j];
-        if (!m) continue;
+        for (int j = 0; j < model->num_members; j++) {
+            if (model->members[j].id == ml.mid) {
+                m = &model->members[j];
+                break;
+            }
+        }
+        if (!m || ml.axis != 'Z') {
+            free(K); free(F);
+            return -1;
+        }
         int idx1 = find_joint_index(model, m->j1_id);
         int idx2 = find_joint_index(model, m->j2_id);
         if (idx1 < 0 || idx2 < 0) {
@@ -493,43 +602,59 @@ int stress_solve(StressModel* model) {
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
         double L = sqrt(dx*dx + dy*dy);
-        if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
-            !isfinite(L) || L <= 1e-12 || !isfinite(m->iy) || m->iy < 0.0 ||
-            !isfinite(m->ix) || m->ix < 0.0) {
+        if (!isfinite(L) || L <= 1e-12) {
             free(K); free(F);
             return -1;
         }
         double c = dx / L;
         double s = dy / L;
+        double fef_l[6] = {0};
         if (ml.type == 'U') {
             double w = ml.vals[0];
-            double fef_l[6] = {w*L/2, 0, -w*L*L/12, w*L/2, 0, w*L*L/12};
-            double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
-            for (int k=0; k<3; k++) {
-                for (int d=0; d<3; d++) {
-                    F[idx1*3+d] += Tn[k][d] * fef_l[k];
-                    F[idx2*3+d] += Tn[k][d] * fef_l[k+3];
-                }
+            double a = 0.0, b = L;
+            if (ml.num_vals >= 3 && !(ml.vals[1] == 0.0 && ml.vals[2] == 0.0)) {
+                a = ml.vals[1];
+                b = ml.vals[2];
             }
-        } else if (ml.type == 'C') {
-            double p = ml.vals[0];
-            if (ml.vals[1] < 0.0 || ml.vals[1] > L) {
+            if (!isfinite(w) || !isfinite(a) || !isfinite(b) || a < 0.0 || b > L || a >= b) {
                 free(K); free(F);
                 return -1;
             }
-            double a = (ml.vals[1] > 0.0) ? ml.vals[1] : L/2;
+            compute_distributed_fef(L, w, w, a, b, fef_l);
+        } else if (ml.type == 'L') {
+            double wa = ml.vals[0], wb = ml.vals[1];
+            double a = 0.0, b = L;
+            if (ml.num_vals >= 4 && !(ml.vals[2] == 0.0 && ml.vals[3] == 0.0)) {
+                a = ml.vals[2];
+                b = ml.vals[3];
+            }
+            if (!isfinite(wa) || !isfinite(wb) || !isfinite(a) || !isfinite(b) ||
+                a < 0.0 || b > L || a >= b) {
+                free(K); free(F);
+                return -1;
+            }
+            compute_distributed_fef(L, wa, wb, a, b, fef_l);
+        } else if (ml.type == 'C') {
+            double p = ml.vals[0];
+            double a = (ml.num_vals == 1) ? (L / 2.0) : ml.vals[1];
+            if (!isfinite(p) || !isfinite(a) || a < 0.0 || a > L) {
+                free(K); free(F);
+                return -1;
+            }
             double b = L - a;
-            double fef_w1 = p * b*b * (3*a + b) / (L*L*L);
-            double fef_m1 = -p * a * b*b / (L*L);
-            double fef_w2 = p * a*a * (a + 3*b) / (L*L*L);
-            double fef_m2 = p * a*a * b / (L*L);
-            double fef_l[6] = {fef_w1, 0, fef_m1, fef_w2, 0, fef_m2};
-            double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
-            for (int k=0; k<3; k++) {
-                for (int d=0; d<3; d++) {
-                    F[idx1*3+d] += Tn[k][d] * fef_l[k];
-                    F[idx2*3+d] += Tn[k][d] * fef_l[k+3];
-                }
+            fef_l[0] = p * b*b * (3*a + b) / (L*L*L);
+            fef_l[2] = -p * a * b*b / (L*L);
+            fef_l[3] = p * a*a * (a + 3*b) / (L*L*L);
+            fef_l[5] = p * a*a * b / (L*L);
+        } else {
+            free(K); free(F);
+            return -1;
+        }
+        double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
+        for (int k = 0; k < 3; k++) {
+            for (int d = 0; d < 3; d++) {
+                F[idx1*3+d] += Tn[k][d] * fef_l[k];
+                F[idx2*3+d] += Tn[k][d] * fef_l[k+3];
             }
         }
     }
@@ -728,6 +853,7 @@ static MemberLoad make_member_load(int mid, char axis, char type, const double v
     ml.axis = (char)toupper((unsigned char)axis);
     ml.type = (char)toupper((unsigned char)type);
     if (vals) {
+        ml.num_vals = 4;
         memcpy(ml.vals, vals, sizeof(ml.vals));
     }
     return ml;
@@ -872,7 +998,11 @@ int stress_model_add_member_load(StressModel* model, int mid, char axis, char ty
 int stress_model_insert_member_load(StressModel* model, int index, int mid, char axis,
                                     char type, const double vals[4]) {
     if (!model) return -1;
-    MemberLoad ml = make_member_load(mid, axis, type, vals);
+    char upper_axis = (char)toupper((unsigned char)axis);
+    char upper_type = (char)toupper((unsigned char)type);
+    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
+    if (upper_type != 'U' && upper_type != 'C' && upper_type != 'L') return -1;
+    MemberLoad ml = make_member_load(mid, upper_axis, upper_type, vals);
     if (insert_item((void**)&model->member_loads, &model->num_member_loads,
                     &model->max_member_loads, index, &ml, sizeof(MemberLoad)) != 0) {
         return -1;
@@ -884,7 +1014,11 @@ int stress_model_insert_member_load(StressModel* model, int index, int mid, char
 int stress_model_update_member_load(StressModel* model, int index, int mid, char axis,
                                     char type, const double vals[4]) {
     if (!model || index < 0 || index >= model->num_member_loads) return -1;
-    model->member_loads[index] = make_member_load(mid, axis, type, vals);
+    char upper_axis = (char)toupper((unsigned char)axis);
+    char upper_type = (char)toupper((unsigned char)type);
+    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
+    if (upper_type != 'U' && upper_type != 'C' && upper_type != 'L') return -1;
+    model->member_loads[index] = make_member_load(mid, upper_axis, upper_type, vals);
     invalidate_results(model);
     return 0;
 }
