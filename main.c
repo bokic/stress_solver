@@ -26,17 +26,17 @@ static void stress_print_results(const StressModel* model) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Usage: %s <filename.dat>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <filename.dat>\n", argv[0]);
         return 1;
     }
 
     StressModel* model = stress_create();
     if (!model) {
-        printf("Error allocating model.\n");
+        fprintf(stderr, "Error allocating model.\n");
         return 1;
     }
     if (stress_load_dat(model, argv[1]) != 0) {
-        printf("Error loading file: %s\n", argv[1]);
+        fprintf(stderr, "Error loading file: %s\n", argv[1]);
         stress_free(model);
         return 1;
     }
@@ -46,12 +46,13 @@ int main(int argc, char** argv) {
            stress_model_get_num_joints(model),
            stress_model_get_num_members(model));
 
-    if (stress_solve(model) == 0) {
-        stress_print_results(model);
-    } else {
-        printf("Error solving model.\n");
+    if (stress_solve(model) != 0) {
+        fprintf(stderr, "Error solving model.\n");
+        stress_free(model);
+        return 1;
     }
 
+    stress_print_results(model);
     stress_free(model);
     return 0;
 }

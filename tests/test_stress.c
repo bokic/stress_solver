@@ -401,6 +401,51 @@ static void test_member_loads_thru_bounded(void) {
     stress_free(m);
 }
 
+#ifdef STRESS_CLI_PATH
+static void write_file_str(const char* path, const char* content) {
+    FILE* f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs(content, f);
+    fclose(f);
+}
+
+static void test_cli_exit_codes(void) {
+    char cmd[512];
+
+    // No arguments -> non-zero exit
+    snprintf(cmd, sizeof(cmd), "%s >/dev/null 2>&1", STRESS_CLI_PATH);
+    CHECK(system(cmd) != 0);
+
+    // Nonexistent file -> non-zero exit
+    snprintf(cmd, sizeof(cmd), "%s /tmp/stress_nonexistent_file_12345.dat >/dev/null 2>&1",
+             STRESS_CLI_PATH);
+    CHECK(system(cmd) != 0);
+
+    // Singular model -> non-zero exit
+    const char* bad_path = "/tmp/stress_cli_bad.dat";
+    write_file_str(bad_path,
+                   "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+                   "JOINT COOR\n1 0.0 0.0\n2 1.0 0.0\n"
+                   "MEMB INCI\n1 1 2\n"
+                   "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0 IX 1.0\nSOLVE\n");
+    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", STRESS_CLI_PATH, bad_path);
+    CHECK(system(cmd) != 0);
+    remove(bad_path);
+
+    // Valid solvable model -> zero exit
+    const char* ok_path = "/tmp/stress_cli_ok.dat";
+    write_file_str(ok_path,
+                   "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+                   "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+                   "MEMB INCI\n1 1 2\n"
+                   "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+                   "JOINT LOADS\n2 FORCE Z -10.0\nSOLVE\n");
+    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", STRESS_CLI_PATH, ok_path);
+    CHECK(system(cmd) == 0);
+    remove(ok_path);
+}
+#endif
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -409,6 +454,9 @@ int main(void) {
     test_getters_and_dynamic_growth();
     test_error_cases();
     test_mutators_from_scratch();
+#ifdef STRESS_CLI_PATH
+    test_cli_exit_codes();
+#endif
     printf("All stress_solver tests passed.\n");
     return 0;
 }
