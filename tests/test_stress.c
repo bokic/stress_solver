@@ -491,19 +491,18 @@ static void test_numerical_scaling_and_nonfinite(void) {
     CHECK(stress_solve(mech) == -1);
     stress_free(mech);
 
-    // 3. Non-finite G (POISSON -1.0 -> G = inf) and non-positive E
-    StressModel* inf_g = load_from_string(
-        "TYPE PLANE GRID\n"
-        "CONSTANTS E 2.0e7 POISSON -1.0\n"
-        "JOINT COOR\n"
-        "1 0.0 0.0 SUPPORT\n"
-        "2 4.0 0.0\n"
-        "MEMB INCI\n"
-        "1 1 2\n"
-        "MEMBER PROPERTIES\n"
-        "1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
-        "SOLVE\n");
-    CHECK(stress_solve(inf_g) == -1);
+    // 3. Non-finite G (POISSON -1.0 rejected at load, and NAN/Inf G rejected at solve)
+    const char* inf_g_path = "/tmp/stress_test_inf_g.dat";
+    FILE* fg = fopen(inf_g_path, "w");
+    CHECK(fg != NULL);
+    fputs("TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON -1.0\n"
+          "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+          "MEMB INCI\n1 1 2\n"
+          "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n", fg);
+    fclose(fg);
+    StressModel* inf_g = stress_create();
+    CHECK(stress_load_dat(inf_g, inf_g_path) == -1);
+    remove(inf_g_path);
     stress_free(inf_g);
 
     StressModel* bad_e = stress_create();
@@ -606,12 +605,76 @@ static void test_member_loads_edge_cases(void) {
     stress_free(bad_mid);
 }
 
+static void test_dat_parser_robustness(void) {
+    // Long >400 char comment containing SOLVE and digits, STRUCTURE SOLVE TEST title,
+    // multi-line CONSTANTS with tabs, PROP before INCI with partial updates,
+    // RELE before COOR with THRU and MOMENT X Y shorthand, and repeated load reset.
+    const char* path = "/tmp/stress_test_robust.dat";
+    FILE* f = fopen(path, "w");
+    CHECK(f != NULL);
+    fprintf(f, "STRUCTURE SOLVE TEST\n");
+    fprintf(f, "* ");
+    for (int i = 0; i < 40; i++) fprintf(f, "123 SOLVE ");
+    fprintf(f, "\n");
+    fprintf(f, "type plane grid\n");
+    fprintf(f, "CONSTANTS\n");
+    fprintf(f, "E\t2.0e7 ALL\n");
+    fprintf(f, "G\t8.0e6 ALL\n");
+    fprintf(f, "JOINT RELEASES\n");
+    fprintf(f, "1 MOMENT Y\n");
+    fprintf(f, "2 THRU 3 MOMENT X Y\n");
+    fprintf(f, "MEMBER PROPERTIES\n");
+    fprintf(f, "1 AZ 1.0 IY 1.0e-3\n");
+    fprintf(f, "1 IX 2.0e-3\n");
+    fprintf(f, "2 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n");
+    fprintf(f, "Member Incidences\n");
+    fprintf(f, "1 1 2\n");
+    fprintf(f, "2 2 3\n");
+    fprintf(f, "JOINT COOR\n");
+    fprintf(f, "1 0.0 0.0 SUPPORT\n");
+    fprintf(f, "2 3.0 0.0\n");
+    fprintf(f, "3 6.0 0.0 SUPPORT\n");
+    fprintf(f, "MEMBER LOADS\n");
+    fprintf(f, "1 THRU 2 FORCE Z UNIFORM -2.0\n");
+    fprintf(f, "SOLVE\n");
+    fclose(f);
+
+    StressModel* m = stress_create();
+    // Pre-populate to verify repeated stress_load_dat resets state
+    CHECK(stress_model_add_joint(m, 99, 1.0, 1.0, 1, NULL) == 0);
+    CHECK(stress_load_dat(m, path) == 0);
+    remove(path);
+
+    CHECK(stress_model_get_num_joints(m) == 3);
+    CHECK(stress_model_get_num_members(m) == 2);
+    CHECK(approx(stress_model_get_E(m), 2.0e7, 1e-6));
+    CHECK(approx(stress_model_get_G(m), 8.0e6, 1e-6));
+    CHECK(approx(stress_member_get_iy(stress_model_get_member(m, 0)), 1.0e-3, 1e-9));
+    CHECK(approx(stress_member_get_ix(stress_model_get_member(m, 0)), 2.0e-3, 1e-9));
+    CHECK(strcmp(stress_joint_get_releases(stress_model_get_joint(m, 0)), "MY") == 0);
+    CHECK(strcmp(stress_joint_get_releases(stress_model_get_joint(m, 2)), "MXMY") == 0);
+    CHECK(stress_solve(m) == 0);
+    CHECK(approx(stress_model_get_reactions(m)[0], 6.0, 1e-5));
+    CHECK(approx(stress_model_get_reactions(m)[6], 6.0, 1e-5));
+    stress_free(m);
+
+    // Unsupported TYPE rejected by stress_solve
+    StressModel* bad_type = load_from_string(
+        "TYPE PLANE FRAME\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n");
+    CHECK(stress_solve(bad_type) == -1);
+    stress_free(bad_type);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
     test_simply_supported_uniform_load();
     test_member_loads_thru_bounded();
     test_member_loads_edge_cases();
+    test_dat_parser_robustness();
     test_getters_and_dynamic_growth();
     test_error_cases();
     test_numerical_scaling_and_nonfinite();

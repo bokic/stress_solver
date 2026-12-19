@@ -8,7 +8,7 @@ A modern implementation of the structural analysis solver for **CIVILSOFT STRESS
 - **Structural Analysis Engine**:
   - Implements Finite Element Method (FEM) for `PLANE GRID` elements.
   - Accounts for both bending ($EI$) and torsional ($GJ$) stiffness.
-  - Supports joint releases (hinges) for complex connectivity.
+  - Supports support joint releases (FORCE Z, MOMENT X, MOMENT Y).
 - **Loading Conditions**:
   - Joint concentrated loads.
   - Member uniform and concentrated loads.

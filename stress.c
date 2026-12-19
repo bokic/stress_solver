@@ -108,6 +108,31 @@ static int ci_eq(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
+static int ci_prefix4(const char* tok, const char* prefix4) {
+    for (int i = 0; i < 4; i++) {
+        if (tok[i] == '\0' || prefix4[i] == '\0') return 0;
+        if (toupper((unsigned char)tok[i]) != toupper((unsigned char)prefix4[i])) return 0;
+    }
+    return 1;
+}
+
+static int next_token(const char** p, char* out, size_t cap) {
+    const char* s = *p;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s == '\0') {
+        *p = s;
+        return 0;
+    }
+    size_t len = 0;
+    while (*s && !isspace((unsigned char)*s)) {
+        if (len + 1 < cap) out[len++] = *s;
+        s++;
+    }
+    out[len] = '\0';
+    *p = s;
+    return 1;
+}
+
 static int parse_mload_type(const char* s, char* out_type) {
     if (ci_eq(s, "UNIFORM") || ci_eq(s, "UNIF")) { *out_type = 'U'; return 0; }
     if (ci_eq(s, "CONCENTRATED") || ci_eq(s, "CONC")) { *out_type = 'C'; return 0; }
@@ -123,52 +148,159 @@ static void invalidate_results(StressModel* model) {
     model->reactions = NULL;
 }
 
+static void reset_model(StressModel* model) {
+    if (!model) return;
+    invalidate_results(model);
+    model->num_joints = 0;
+    model->num_members = 0;
+    model->num_joint_loads = 0;
+    model->num_member_loads = 0;
+    model->E = 0.0;
+    model->G = 0.0;
+    model->type[0] = '\0';
+}
+
+static int read_line_dyn(FILE* f, char** buf, size_t* cap) {
+    if (!*buf) {
+        *cap = MAX_LINE;
+        *buf = malloc(*cap);
+        if (!*buf) return -1;
+    }
+    size_t len = 0;
+    (*buf)[0] = '\0';
+    while (fgets(*buf + len, (int)(*cap - len), f)) {
+        len += strlen(*buf + len);
+        if (len > 0 && (*buf)[len - 1] == '\n') return 1;
+        if (feof(f)) return 1;
+        if (*cap >= (size_t)1048576) return -1;
+        size_t new_cap = (*cap) * 2;
+        if (new_cap > (size_t)1048576) new_cap = (size_t)1048576;
+        char* tmp = realloc(*buf, new_cap);
+        if (!tmp) return -1;
+        *buf = tmp;
+        *cap = new_cap;
+    }
+    return (len > 0) ? 1 : 0;
+}
+
+typedef struct {
+    int start, end;
+    int has_az, has_iy, has_ix;
+    double az, iy, ix;
+} PropRule;
+
+typedef struct {
+    int start, end;
+    int fz, mx, my;
+} ReleaseRule;
+
+typedef struct {
+    int start, end;
+    int has_thru;
+    MemberLoad ml;
+} MloadRule;
+
+static void parse_constants_tokens(const char* p, double* E, double* G, double* nu,
+                                   int* has_E, int* has_G, int* has_nu) {
+    char tok[64];
+    while (next_token(&p, tok, sizeof(tok))) {
+        if (ci_eq(tok, "E")) {
+            char val_tok[64];
+            if (next_token(&p, val_tok, sizeof(val_tok))) {
+                char* ep = NULL;
+                double v = strtod(val_tok, &ep);
+                if (ep != val_tok && *ep == '\0') { *E = v; *has_E = 1; }
+            }
+        } else if (ci_eq(tok, "G")) {
+            char val_tok[64];
+            if (next_token(&p, val_tok, sizeof(val_tok))) {
+                char* ep = NULL;
+                double v = strtod(val_tok, &ep);
+                if (ep != val_tok && *ep == '\0') { *G = v; *has_G = 1; }
+            }
+        } else if (ci_prefix4(tok, "POIS")) {
+            char val_tok[64];
+            if (next_token(&p, val_tok, sizeof(val_tok))) {
+                char* ep = NULL;
+                double v = strtod(val_tok, &ep);
+                if (ep != val_tok && *ep == '\0') { *nu = v; *has_nu = 1; }
+            }
+        }
+    }
+}
+
+static void append_release_tag(char* rel, size_t cap, const char* tag) {
+    if (!strstr(rel, tag) && strlen(rel) + strlen(tag) < cap) {
+        strcat(rel, tag);
+    }
+}
+
 int stress_load_dat(StressModel* model, const char* filename) {
     if (!model || !filename) return -1;
     FILE* f = fopen(filename, "r");
     if (!f) return -1;
-    invalidate_results(model);
+    reset_model(model);
 
-    char line[MAX_LINE];
+    char* line = NULL;
+    size_t line_cap = 0;
     char section[64] = "";
+    int has_E = 0, has_G = 0, has_nu = 0;
+    double nu = 0.2;
 
-    while (fgets(line, MAX_LINE, f)) {
+    PropRule* prop_rules = NULL;
+    int num_prop_rules = 0, max_prop_rules = 0;
+    ReleaseRule* rele_rules = NULL;
+    int num_rele_rules = 0, max_rele_rules = 0;
+    MloadRule* mload_rules = NULL;
+    int num_mload_rules = 0, max_mload_rules = 0;
+
+    int rc = 0;
+    int rstat;
+    while ((rstat = read_line_dyn(f, &line, &line_cap)) > 0) {
         trim(line);
         if (line[0] == 0 || line[0] == '*') continue;
 
-        if (strncmp(line, "TYPE", 4) == 0 && (line[4] == '\0' || isspace((unsigned char)line[4]))) {
-            char t1[16] = "", t2[16] = "";
-            int n_tok = sscanf(line + 4, "%15s %15s", t1, t2);
+        const char* scan = line;
+        char t1[64] = "", t2[64] = "";
+        next_token(&scan, t1, sizeof(t1));
+        const char* after_t1 = scan;
+        next_token(&scan, t2, sizeof(t2));
+
+        if (ci_eq(t1, "SOLVE") || ci_prefix4(t1, "FINI")) break;
+
+        if (ci_eq(t1, "TYPE")) {
+            char t3[16] = "", t4[16] = "";
+            int n_tok = sscanf(after_t1, "%15s %15s", t3, t4);
             if (n_tok == 2) {
-                snprintf(model->type, sizeof(model->type), "%s %s", t1, t2);
+                snprintf(model->type, sizeof(model->type), "%s %s", t3, t4);
             } else if (n_tok == 1) {
-                snprintf(model->type, sizeof(model->type), "%s", t1);
+                snprintf(model->type, sizeof(model->type), "%s", t3);
             }
             continue;
         }
-        if (strncmp(line, "CONSTANTS", 9) == 0 && (line[9] == '\0' || isspace((unsigned char)line[9]))) {
-            double nu = 0.2;
-            char* e_ptr = strstr(line, "E ");
-            if (e_ptr) sscanf(e_ptr + 2, "%lf", &model->E);
-            char* p_ptr = strstr(line, "POISSON");
-            if (p_ptr) sscanf(p_ptr + 7, "%lf", &nu);
-            char* g_ptr = strstr(line, "G ");
-            if (g_ptr && sscanf(g_ptr + 2, "%lf", &model->G) == 1) {
-                /* explicit G */
-            } else {
-                model->G = model->E / (2.0 * (1.0 + nu));
-            }
+        if (ci_prefix4(t1, "CONS")) {
+            snprintf(section, sizeof(section), "CONST");
+            parse_constants_tokens(after_t1, &model->E, &model->G, &nu,
+                                   &has_E, &has_G, &has_nu);
+            continue;
+        }
+        if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "COOR")) { snprintf(section, sizeof(section), "COOR"); continue; }
+        if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "INCI")) { snprintf(section, sizeof(section), "INCI"); continue; }
+        if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "PROP")) { snprintf(section, sizeof(section), "PROP"); continue; }
+        if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "RELE")) { snprintf(section, sizeof(section), "RELE"); continue; }
+        if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "LOAD")) { snprintf(section, sizeof(section), "JLOAD"); continue; }
+        if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "LOAD")) { snprintf(section, sizeof(section), "MLOAD"); continue; }
+        if (ci_prefix4(t1, "STRU") || ci_prefix4(t1, "LOAD") ||
+            ci_prefix4(t1, "TABU") || ci_prefix4(t1, "PRIN")) {
+            section[0] = '\0';
             continue;
         }
 
-        // Section markers
-        if (strstr(line, "JOINT COOR")) { snprintf(section, sizeof(section), "COOR"); continue; }
-        if (strstr(line, "MEMB INCI")) { snprintf(section, sizeof(section), "INCI"); continue; }
-        if (strstr(line, "MEMBER PROPERTIES")) { snprintf(section, sizeof(section), "PROP"); continue; }
-        if (strstr(line, "JOINT RELEASES")) { snprintf(section, sizeof(section), "RELE"); continue; }
-        if (strstr(line, "JOINT LOADS")) { snprintf(section, sizeof(section), "JLOAD"); continue; }
-        if (strstr(line, "MEMBER LOADS")) { snprintf(section, sizeof(section), "MLOAD"); continue; }
-        if (strstr(line, "SOLVE")) break;
+        if (strcmp(section, "CONST") == 0) {
+            parse_constants_tokens(line, &model->E, &model->G, &nu,
+                                   &has_E, &has_G, &has_nu);
+            continue;
+        }
 
         // Skip non-numeric lines in sections (like header commands)
         if (!isdigit((unsigned char)line[0])) continue;
@@ -176,11 +308,14 @@ int stress_load_dat(StressModel* model, const char* filename) {
         if (strcmp(section, "COOR") == 0) {
             Joint j = {0};
             if (sscanf(line, "%d %lf %lf", &j.id, &j.x, &j.y) >= 3) {
-                if (strstr(line, "SUPPORT")) j.is_support = 1;
+                const char* p = line;
+                char tok[64];
+                while (next_token(&p, tok, sizeof(tok))) {
+                    if (ci_prefix4(tok, "SUPP")) { j.is_support = 1; break; }
+                }
                 if (ensure_capacity((void**)&model->joints, &model->max_joints,
                                     model->num_joints, sizeof(Joint)) != 0) {
-                    fclose(f);
-                    return -1;
+                    rc = -1; break;
                 }
                 model->joints[model->num_joints++] = j;
             }
@@ -189,165 +324,259 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (sscanf(line, "%d %d %d", &m.id, &m.j1_id, &m.j2_id) == 3) {
                 if (ensure_capacity((void**)&model->members, &model->max_members,
                                     model->num_members, sizeof(Member)) != 0) {
-                    fclose(f);
-                    return -1;
+                    rc = -1; break;
                 }
                 model->members[model->num_members++] = m;
             }
         } else if (strcmp(section, "PROP") == 0) {
-            int start = 0, end = 0;
-            double az=0, iy=0, ix=0;
-            if (strstr(line, "THRU")) {
-                if (sscanf(line, "%d THRU %d", &start, &end) != 2) continue;
-            } else {
-                if (sscanf(line, "%d", &start) != 1) continue;
-                end = start;
-            }
-            char* p;
-            if ((p = strstr(line, "AZ"))) sscanf(p+2, "%lf", &az);
-            if ((p = strstr(line, "IY"))) sscanf(p+2, "%lf", &iy);
-            if ((p = strstr(line, "IX"))) sscanf(p+2, "%lf", &ix);
-            for (int i=0; i < model->num_members; i++) {
-                if (model->members[i].id >= start && model->members[i].id <= end) {
-                    model->members[i].az = az;
-                    model->members[i].iy = iy;
-                    model->members[i].ix = ix;
+            const char* p = line;
+            char tok[64];
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            char* ep = NULL;
+            long s_id = strtol(tok, &ep, 10);
+            if (ep == tok || *ep != '\0') continue;
+            PropRule pr = {0};
+            pr.start = (int)s_id;
+            pr.end = pr.start;
+            while (next_token(&p, tok, sizeof(tok))) {
+                if (ci_eq(tok, "THRU")) {
+                    char end_tok[64];
+                    if (!next_token(&p, end_tok, sizeof(end_tok))) { rc = -1; break; }
+                    long e_id = strtol(end_tok, &ep, 10);
+                    if (ep == end_tok || *ep != '\0') { rc = -1; break; }
+                    pr.end = (int)e_id;
+                } else if (ci_eq(tok, "AZ")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.az = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_az = 1;
+                    }
+                } else if (ci_eq(tok, "IY")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.iy = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_iy = 1;
+                    }
+                } else if (ci_eq(tok, "IX")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.ix = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_ix = 1;
+                    }
                 }
             }
+            if (rc != 0) break;
+            if (ensure_capacity((void**)&prop_rules, &max_prop_rules,
+                                num_prop_rules, sizeof(PropRule)) != 0) {
+                rc = -1; break;
+            }
+            prop_rules[num_prop_rules++] = pr;
         } else if (strcmp(section, "RELE") == 0) {
-            int jid = 0;
-            if (sscanf(line, "%d", &jid) != 1) continue;
-            for (int i=0; i < model->num_joints; i++) {
-                if (model->joints[i].id == jid) {
-                    char* rel = model->joints[i].releases;
-                    size_t cap = sizeof(model->joints[i].releases);
-                    if (strstr(line, "MOMENT X") && !strstr(rel, "MX") && strlen(rel) + 2 < cap) {
-                        strcat(rel, "MX");
-                    }
-                    if (strstr(line, "MOMENT Y") && !strstr(rel, "MY") && strlen(rel) + 2 < cap) {
-                        strcat(rel, "MY");
-                    }
+            const char* p = line;
+            char tok[64];
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            char* ep = NULL;
+            long s_id = strtol(tok, &ep, 10);
+            if (ep == tok || *ep != '\0') continue;
+            ReleaseRule rr = {0};
+            rr.start = (int)s_id;
+            rr.end = rr.start;
+            char mode = '\0'; // 'F' or 'M'
+            while (next_token(&p, tok, sizeof(tok))) {
+                if (ci_eq(tok, "THRU")) {
+                    char end_tok[64];
+                    if (!next_token(&p, end_tok, sizeof(end_tok))) { rc = -1; break; }
+                    long e_id = strtol(end_tok, &ep, 10);
+                    if (ep == end_tok || *ep != '\0') { rc = -1; break; }
+                    rr.end = (int)e_id;
+                } else if (ci_prefix4(tok, "FORC")) {
+                    mode = 'F';
+                } else if (ci_prefix4(tok, "MOME")) {
+                    mode = 'M';
+                } else if (ci_eq(tok, "Z") && mode == 'F') {
+                    rr.fz = 1;
+                } else if (ci_eq(tok, "X") && mode == 'M') {
+                    rr.mx = 1;
+                } else if (ci_eq(tok, "Y") && mode == 'M') {
+                    rr.my = 1;
                 }
             }
+            if (rc != 0) break;
+            if (ensure_capacity((void**)&rele_rules, &max_rele_rules,
+                                num_rele_rules, sizeof(ReleaseRule)) != 0) {
+                rc = -1; break;
+            }
+            rele_rules[num_rele_rules++] = rr;
         } else if (strcmp(section, "JLOAD") == 0) {
-            JointLoad jl = {0};
-            char axis_str[8] = "";
-            if (sscanf(line, "%d FORCE %7s %lf", &jl.jid, axis_str, &jl.magnitude) == 3) {
-                jl.type = 'F';
-            } else if (sscanf(line, "%d MOMENT %7s %lf", &jl.jid, axis_str, &jl.magnitude) == 3) {
-                jl.type = 'M';
-            } else {
+            const char* p = line;
+            char id_tok[64], kind_tok[64], axis_tok[64], mag_tok[64];
+            if (!next_token(&p, id_tok, sizeof(id_tok)) ||
+                !next_token(&p, kind_tok, sizeof(kind_tok)) ||
+                !next_token(&p, axis_tok, sizeof(axis_tok)) ||
+                !next_token(&p, mag_tok, sizeof(mag_tok))) {
                 continue;
             }
-            if (axis_str[1] != '\0') continue;
-            jl.axis = (char)toupper((unsigned char)axis_str[0]);
+            char* ep = NULL;
+            long jid = strtol(id_tok, &ep, 10);
+            if (ep == id_tok || *ep != '\0') continue;
+            JointLoad jl = {0};
+            jl.jid = (int)jid;
+            if (ci_prefix4(kind_tok, "FORC")) jl.type = 'F';
+            else if (ci_prefix4(kind_tok, "MOME")) jl.type = 'M';
+            else continue;
+            if (axis_tok[1] != '\0') continue;
+            jl.axis = (char)toupper((unsigned char)axis_tok[0]);
+            jl.magnitude = strtod(mag_tok, &ep);
+            if (ep == mag_tok || *ep != '\0') continue;
             if (ensure_capacity((void**)&model->joint_loads, &model->max_joint_loads,
                                 model->num_joint_loads, sizeof(JointLoad)) != 0) {
-                fclose(f);
-                return -1;
+                rc = -1; break;
             }
             model->joint_loads[model->num_joint_loads++] = jl;
         } else if (strcmp(section, "MLOAD") == 0) {
-            int start = 0, end = 0;
-            int has_thru = (strstr(line, "THRU") != NULL);
-            if (has_thru) {
-                if (sscanf(line, "%d THRU %d", &start, &end) != 2) continue;
-            } else {
-                if (sscanf(line, "%d", &start) != 1) continue;
-                end = start;
+            const char* p = line;
+            char tok[64];
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            char* ep = NULL;
+            long s_id = strtol(tok, &ep, 10);
+            if (ep == tok || *ep != '\0') continue;
+            MloadRule mr = {0};
+            mr.start = (int)s_id;
+            mr.end = mr.start;
+
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            if (ci_eq(tok, "THRU")) {
+                mr.has_thru = 1;
+                if (!next_token(&p, tok, sizeof(tok))) { rc = -1; break; }
+                long e_id = strtol(tok, &ep, 10);
+                if (ep == tok || *ep != '\0') { rc = -1; break; }
+                mr.end = (int)e_id;
+                if (!next_token(&p, tok, sizeof(tok))) continue;
             }
-            if (start > end) {
-                fclose(f);
-                return -1;
-            }
-            MemberLoad ml = {0};
+            if (mr.start > mr.end) { rc = -1; break; }
+
+            if (!ci_prefix4(tok, "FORC")) continue;
+
             char axis_str[16] = "", type_str[32] = "";
-            char* f_ptr = strstr(line, "FORCE");
-            if (f_ptr) {
-                int consumed = 0;
-                if (sscanf(f_ptr, "FORCE %15s %31s%n", axis_str, type_str, &consumed) < 2) {
-                    fclose(f);
-                    return -1;
-                }
-                if (axis_str[1] != '\0') {
-                    fclose(f);
-                    return -1;
-                }
-                ml.axis = (char)toupper((unsigned char)axis_str[0]);
-                if (ml.axis != 'X' && ml.axis != 'Y' && ml.axis != 'Z') {
-                    fclose(f);
-                    return -1;
-                }
-                if (parse_mload_type(type_str, &ml.type) != 0) {
-                    fclose(f);
-                    return -1;
-                }
+            if (!next_token(&p, axis_str, sizeof(axis_str)) ||
+                !next_token(&p, type_str, sizeof(type_str))) {
+                rc = -1; break;
+            }
+            if (axis_str[1] != '\0') { rc = -1; break; }
+            mr.ml.axis = (char)toupper((unsigned char)axis_str[0]);
+            if (mr.ml.axis != 'X' && mr.ml.axis != 'Y' && mr.ml.axis != 'Z') {
+                rc = -1; break;
+            }
+            if (parse_mload_type(type_str, &mr.ml.type) != 0) {
+                rc = -1; break;
+            }
 
-                // Parse up to 4 numeric values after the type string using strtod
-                const char* p = f_ptr + consumed;
-                while (*p) {
-                    while (*p && isspace((unsigned char)*p)) p++;
-                    if (!*p) break;
-                    if (ml.num_vals >= 4) {
-                        fclose(f);
-                        return -1;
-                    }
-                    char* endptr = NULL;
-                    double val = strtod(p, &endptr);
-                    if (endptr == p || (*endptr != '\0' && !isspace((unsigned char)*endptr))) {
-                        fclose(f);
-                        return -1;
-                    }
-                    ml.vals[ml.num_vals++] = val;
-                    p = endptr;
+            while (*p) {
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (!*p) break;
+                if (mr.ml.num_vals >= 4) { rc = -1; break; }
+                char* endptr = NULL;
+                double val = strtod(p, &endptr);
+                if (endptr == p || (*endptr != '\0' && !isspace((unsigned char)*endptr))) {
+                    rc = -1; break;
                 }
+                mr.ml.vals[mr.ml.num_vals++] = val;
+                p = endptr;
+            }
+            if (rc != 0) break;
 
-                int valid_count = 0;
-                if (ml.type == 'U') valid_count = (ml.num_vals == 1 || ml.num_vals == 3);
-                else if (ml.type == 'C') valid_count = (ml.num_vals == 1 || ml.num_vals == 2);
-                else if (ml.type == 'L') valid_count = (ml.num_vals == 2 || ml.num_vals == 4);
-                if (!valid_count) {
-                    fclose(f);
-                    return -1;
+            int valid_count = 0;
+            if (mr.ml.type == 'U') valid_count = (mr.ml.num_vals == 1 || mr.ml.num_vals == 3);
+            else if (mr.ml.type == 'C') valid_count = (mr.ml.num_vals == 1 || mr.ml.num_vals == 2);
+            else if (mr.ml.type == 'L') valid_count = (mr.ml.num_vals == 2 || mr.ml.num_vals == 4);
+            if (!valid_count) { rc = -1; break; }
+
+            if (ensure_capacity((void**)&mload_rules, &max_mload_rules,
+                                num_mload_rules, sizeof(MloadRule)) != 0) {
+                rc = -1; break;
+            }
+            mload_rules[num_mload_rules++] = mr;
+        }
+    }
+    if (rstat < 0) rc = -1;
+
+    if (rc == 0) {
+        if (has_nu && (!isfinite(nu) || 1.0 + nu <= 1e-12)) {
+            rc = -1;
+        } else if (!has_G && has_E) {
+            if (1.0 + nu <= 1e-12) rc = -1;
+            else model->G = model->E / (2.0 * (1.0 + nu));
+        }
+    }
+
+    if (rc == 0) {
+        for (int r = 0; r < num_prop_rules; r++) {
+            PropRule pr = prop_rules[r];
+            for (int i = 0; i < model->num_members; i++) {
+                if (model->members[i].id >= pr.start && model->members[i].id <= pr.end) {
+                    if (pr.has_az) model->members[i].az = pr.az;
+                    if (pr.has_iy) model->members[i].iy = pr.iy;
+                    if (pr.has_ix) model->members[i].ix = pr.ix;
                 }
-
-                if (!has_thru) {
-                    ml.mid = start;
-                    if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
-                                        model->num_member_loads, sizeof(MemberLoad)) != 0) {
-                        fclose(f);
-                        return -1;
-                    }
-                    model->member_loads[model->num_member_loads++] = ml;
-                } else {
-                    int matched = 0;
-                    for (int i = 0; i < model->num_members; i++) {
-                        int m_id = model->members[i].id;
-                        if (m_id >= start && m_id <= end) {
-                            ml.mid = m_id;
-                            if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
-                                                model->num_member_loads, sizeof(MemberLoad)) != 0) {
-                                fclose(f);
-                                return -1;
-                            }
-                            model->member_loads[model->num_member_loads++] = ml;
-                            matched = 1;
-                        }
-                    }
-                    if (!matched) {
-                        ml.mid = start;
+            }
+        }
+        for (int r = 0; r < num_rele_rules; r++) {
+            ReleaseRule rr = rele_rules[r];
+            for (int i = 0; i < model->num_joints; i++) {
+                if (model->joints[i].id >= rr.start && model->joints[i].id <= rr.end) {
+                    char* rel = model->joints[i].releases;
+                    size_t cap = sizeof(model->joints[i].releases);
+                    if (rr.fz) append_release_tag(rel, cap, "FZ");
+                    if (rr.mx) append_release_tag(rel, cap, "MX");
+                    if (rr.my) append_release_tag(rel, cap, "MY");
+                }
+            }
+        }
+        for (int r = 0; r < num_mload_rules; r++) {
+            MloadRule mr = mload_rules[r];
+            if (!mr.has_thru) {
+                mr.ml.mid = mr.start;
+                if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
+                                    model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                    rc = -1; break;
+                }
+                model->member_loads[model->num_member_loads++] = mr.ml;
+            } else {
+                int matched = 0;
+                for (int i = 0; i < model->num_members; i++) {
+                    int m_id = model->members[i].id;
+                    if (m_id >= mr.start && m_id <= mr.end) {
+                        mr.ml.mid = m_id;
                         if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
                                             model->num_member_loads, sizeof(MemberLoad)) != 0) {
-                            fclose(f);
-                            return -1;
+                            rc = -1; break;
                         }
-                        model->member_loads[model->num_member_loads++] = ml;
+                        model->member_loads[model->num_member_loads++] = mr.ml;
+                        matched = 1;
                     }
+                }
+                if (rc != 0) break;
+                if (!matched) {
+                    mr.ml.mid = mr.start;
+                    if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
+                                        model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                        rc = -1; break;
+                    }
+                    model->member_loads[model->num_member_loads++] = mr.ml;
                 }
             }
         }
     }
+
+    free(prop_rules);
+    free(rele_rules);
+    free(mload_rules);
+    free(line);
     fclose(f);
+    if (rc != 0) {
+        reset_model(model);
+        return -1;
+    }
     return 0;
 }
 
@@ -495,6 +724,7 @@ int stress_solve(StressModel* model) {
     if (!model) return -1;
     invalidate_results(model);
     if (model->num_joints <= 0) return -1;
+    if (model->type[0] != '\0' && !ci_eq(model->type, "PLANE GRID")) return -1;
     if (!isfinite(model->E) || model->E <= 0.0 || !isfinite(model->G) || model->G < 0.0) {
         return -1;
     }
@@ -672,6 +902,7 @@ int stress_solve(StressModel* model) {
             free_dofs[num_free++] = i*3+1;
             free_dofs[num_free++] = i*3+2;
         } else {
+            if (strstr(model->joints[i].releases, "FZ")) free_dofs[num_free++] = i*3;
             if (strstr(model->joints[i].releases, "MX")) free_dofs[num_free++] = i*3+1;
             if (strstr(model->joints[i].releases, "MY")) free_dofs[num_free++] = i*3+2;
         }
