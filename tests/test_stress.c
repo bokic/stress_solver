@@ -52,11 +52,14 @@ static void test_cantilever_point_load(void) {
     const double* disp = stress_model_get_displacements(m);
     const double* react = stress_model_get_reactions(m);
 
-    // w = P*L^3 / (3*E*I)
+    // w = P*L^3 / (3*E*I), theta_y = -dw/dx = +P*L^2 / (2*E*I)
     double expected_w = -10.0 * 64.0 / (3.0 * E * 1.0e-3);
+    double expected_rot_y = 10.0 * 16.0 / (2.0 * E * 1.0e-3);
     CHECK(approx(disp[3], expected_w, 1e-9));
-    // Vertical reaction at support 1 = +10.0
+    CHECK(approx(disp[5], expected_rot_y, 1e-9));
+    // Vertical reaction at support 1 = +10.0, M-Y = -40.0
     CHECK(approx(react[0], 10.0, 1e-6));
+    CHECK(approx(react[2], -40.0, 1e-6));
 
     // Re-solve should succeed cleanly without leaks
     CHECK(stress_solve(m) == 0);
@@ -256,8 +259,67 @@ static void test_mutators_from_scratch(void) {
     stress_free(m);
 }
 
+static void test_l_grid_bending_torsion_and_moments(void) {
+    StressModel* m = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 3.0 0.0\n"
+        "3 3.0 3.0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "2 2 3\n"
+        "MEMBER PROPERTIES\n"
+        "1 THRU 2 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n"
+        "JOINT LOADS\n"
+        "3 FORCE Z -10.0\n"
+        "SOLVE\n");
+
+    CHECK(stress_solve(m) == 0);
+    double E = stress_model_get_E(m);
+    double G = stress_model_get_G(m);
+    const double* disp = stress_model_get_displacements(m);
+    const double* react = stress_model_get_reactions(m);
+
+    double expected_w3 = -(2.0 * 10.0 * 27.0 / (3.0 * E * 1.0e-3) +
+                           10.0 * 27.0 / (G * 2.0e-3));
+    CHECK(approx(disp[6], expected_w3, 1e-9));
+    CHECK(approx(react[0], 10.0, 1e-6));
+    CHECK(approx(react[1], 30.0, 1e-6));
+    CHECK(approx(react[2], -30.0, 1e-6));
+    stress_free(m);
+
+    StressModel* mc = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 2.0e7\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 4.0 0.0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT LOADS\n"
+        "2 FORCE Z -10.0\n"
+        "2 MOMENT Y 20.0\n"
+        "SOLVE\n");
+
+    CHECK(stress_solve(mc) == 0);
+    E = stress_model_get_E(mc);
+    disp = stress_model_get_displacements(mc);
+    react = stress_model_get_reactions(mc);
+
+    double expected_wc = -10.0 * 64.0 / (3.0 * E * 1.0e-3) -
+                         20.0 * 16.0 / (2.0 * E * 1.0e-3);
+    CHECK(approx(disp[3], expected_wc, 1e-9));
+    CHECK(approx(react[2], -60.0, 1e-6));
+    stress_free(mc);
+}
+
 int main(void) {
     test_cantilever_point_load();
+    test_l_grid_bending_torsion_and_moments();
     test_simply_supported_uniform_load();
     test_getters_and_dynamic_growth();
     test_error_cases();

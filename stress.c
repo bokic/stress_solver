@@ -357,10 +357,10 @@ int stress_solve(StressModel* model) {
         double E = model->E, G = model->G, Iy = m.iy, J = m.ix;
         double L2 = L*L, L3 = L*L*L;
         double k_bend[4][4] = {
-            {12*E*Iy/L3, 6*E*Iy/L2, -12*E*Iy/L3, 6*E*Iy/L2},
-            {6*E*Iy/L2, 4*E*Iy/L, -6*E*Iy/L2, 2*E*Iy/L},
-            {-12*E*Iy/L3, -6*E*Iy/L2, 12*E*Iy/L3, -6*E*Iy/L2},
-            {6*E*Iy/L2, 2*E*Iy/L, -6*E*Iy/L2, 4*E*Iy/L}
+            { 12*E*Iy/L3, -6*E*Iy/L2, -12*E*Iy/L3, -6*E*Iy/L2},
+            { -6*E*Iy/L2,  4*E*Iy/L,    6*E*Iy/L2,  2*E*Iy/L},
+            {-12*E*Iy/L3,  6*E*Iy/L2,  12*E*Iy/L3,  6*E*Iy/L2},
+            { -6*E*Iy/L2,  2*E*Iy/L,    6*E*Iy/L2,  4*E*Iy/L}
         };
         double kt = G * J / L;
 
@@ -419,7 +419,7 @@ int stress_solve(StressModel* model) {
         double s = dy / L;
         if (ml.type == 'U') {
             double w = ml.vals[0];
-            double fef_l[6] = {w*L/2, 0, w*L*L/12, w*L/2, 0, -w*L*L/12};
+            double fef_l[6] = {w*L/2, 0, -w*L*L/12, w*L/2, 0, w*L*L/12};
             double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
             for (int k=0; k<3; k++) {
                 for (int d=0; d<3; d++) {
@@ -436,9 +436,9 @@ int stress_solve(StressModel* model) {
             double a = (ml.vals[1] > 0.0) ? ml.vals[1] : L/2;
             double b = L - a;
             double fef_w1 = p * b*b * (3*a + b) / (L*L*L);
-            double fef_m1 = p * a * b*b / (L*L);
+            double fef_m1 = -p * a * b*b / (L*L);
             double fef_w2 = p * a*a * (a + 3*b) / (L*L*L);
-            double fef_m2 = -p * a*a * b / (L*L);
+            double fef_m2 = p * a*a * b / (L*L);
             double fef_l[6] = {fef_w1, 0, fef_m1, fef_w2, 0, fef_m2};
             double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
             for (int k=0; k<3; k++) {
