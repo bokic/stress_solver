@@ -1,8 +1,20 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "stress.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#define STRESS_DEV_NULL "NUL"
+#else
+#include <unistd.h>
+#define STRESS_DEV_NULL "/dev/null"
+#endif
 
 #define CHECK(cond)                                                             \
     do {                                                                        \
@@ -15,6 +27,34 @@
 
 static int approx(double a, double b, double tol) {
     return fabs(a - b) <= tol;
+}
+
+static void create_unique_temp_dat(char* out_path, size_t cap, const char* content) {
+#if defined(_WIN32)
+    static unsigned int seq = 0;
+    const char* dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    snprintf(out_path, cap, "%s\\stress_test_%d_%u.dat", dir, _getpid(), seq++);
+    FILE* f = fopen(out_path, "wb");
+    CHECK(f != NULL);
+    fputs(content, f);
+    fclose(f);
+#else
+    const char* dir = getenv("TMPDIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    snprintf(out_path, cap, "%s/stress_test_XXXXXX", dir);
+    int fd = mkstemp(out_path);
+    if (fd < 0) {
+        snprintf(out_path, cap, "./stress_test_XXXXXX");
+        fd = mkstemp(out_path);
+    }
+    CHECK(fd >= 0);
+    FILE* f = fdopen(fd, "w");
+    CHECK(f != NULL);
+    fputs(content, f);
+    fclose(f);
+#endif
 }
 
 static StressModel* load_from_string(const char* content) {
@@ -104,21 +144,26 @@ static void test_simply_supported_uniform_load(void) {
 }
 
 static void test_getters_and_dynamic_growth(void) {
-    const char* path = "/tmp/stress_test_large.dat";
-    FILE* f = fopen(path, "w");
-    CHECK(f != NULL);
-    fprintf(f, "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\nJOINT COOR\n");
+    char buf[16384];
+    size_t off = 0;
+    off += (size_t)snprintf(buf + off, sizeof(buf) - off,
+                            "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\nJOINT COOR\n");
     for (int i = 1; i <= 120; i++) {
-        fprintf(f, "%d %.2f 0.0%s\n", i, (double)(i - 1), (i == 1) ? " SUPPORT" : "");
+        off += (size_t)snprintf(buf + off, sizeof(buf) - off,
+                                "%d %.2f 0.0%s\n", i, (double)(i - 1), (i == 1) ? " SUPPORT" : "");
     }
-    fprintf(f, "MEMB INCI\n");
+    off += (size_t)snprintf(buf + off, sizeof(buf) - off, "MEMB INCI\n");
     for (int i = 1; i <= 119; i++) {
-        fprintf(f, "%d %d %d\n", i, i, i + 1);
+        off += (size_t)snprintf(buf + off, sizeof(buf) - off, "%d %d %d\n", i, i, i + 1);
     }
-    fprintf(f, "MEMBER PROPERTIES\n1 THRU 119 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n");
-    fprintf(f, "JOINT LOADS\n120 FORCE Z -1.0\n");
-    fprintf(f, "MEMBER LOADS\n1 FORCE Z CONCENTRATED -2.0 0.5\nSOLVE\n");
-    fclose(f);
+    off += (size_t)snprintf(buf + off, sizeof(buf) - off,
+                            "MEMBER PROPERTIES\n1 THRU 119 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n"
+                            "JOINT LOADS\n120 FORCE Z -1.0\n"
+                            "MEMBER LOADS\n1 FORCE Z CONCENTRATED -2.0 0.5\nSOLVE\n");
+    CHECK(off < sizeof(buf));
+
+    char path[256];
+    create_unique_temp_dat(path, sizeof(path), buf);
 
     StressModel* m = stress_create();
     CHECK(stress_load_dat(m, path) == 0);
@@ -402,45 +447,40 @@ static void test_member_loads_thru_bounded(void) {
 }
 
 #ifdef STRESS_CLI_PATH
-static void write_file_str(const char* path, const char* content) {
-    FILE* f = fopen(path, "w");
-    CHECK(f != NULL);
-    fputs(content, f);
-    fclose(f);
-}
-
 static void test_cli_exit_codes(void) {
-    char cmd[512];
+    char cmd[768];
 
     // No arguments -> non-zero exit
-    snprintf(cmd, sizeof(cmd), "%s >/dev/null 2>&1", STRESS_CLI_PATH);
+    snprintf(cmd, sizeof(cmd), "\"%s\" >%s 2>&1", STRESS_CLI_PATH, STRESS_DEV_NULL);
     CHECK(system(cmd) != 0);
 
     // Nonexistent file -> non-zero exit
-    snprintf(cmd, sizeof(cmd), "%s /tmp/stress_nonexistent_file_12345.dat >/dev/null 2>&1",
-             STRESS_CLI_PATH);
+    snprintf(cmd, sizeof(cmd), "\"%s\" nonexistent_stress_file_12345.dat >%s 2>&1",
+             STRESS_CLI_PATH, STRESS_DEV_NULL);
     CHECK(system(cmd) != 0);
 
     // Singular model -> non-zero exit
-    const char* bad_path = "/tmp/stress_cli_bad.dat";
-    write_file_str(bad_path,
-                   "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
-                   "JOINT COOR\n1 0.0 0.0\n2 1.0 0.0\n"
-                   "MEMB INCI\n1 1 2\n"
-                   "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0 IX 1.0\nSOLVE\n");
-    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", STRESS_CLI_PATH, bad_path);
+    char bad_path[256];
+    create_unique_temp_dat(bad_path, sizeof(bad_path),
+                           "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+                           "JOINT COOR\n1 0.0 0.0\n2 1.0 0.0\n"
+                           "MEMB INCI\n1 1 2\n"
+                           "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0 IX 1.0\nSOLVE\n");
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" >%s 2>&1",
+             STRESS_CLI_PATH, bad_path, STRESS_DEV_NULL);
     CHECK(system(cmd) != 0);
     remove(bad_path);
 
     // Valid solvable model -> zero exit
-    const char* ok_path = "/tmp/stress_cli_ok.dat";
-    write_file_str(ok_path,
-                   "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
-                   "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
-                   "MEMB INCI\n1 1 2\n"
-                   "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
-                   "JOINT LOADS\n2 FORCE Z -10.0\nSOLVE\n");
-    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", STRESS_CLI_PATH, ok_path);
+    char ok_path[256];
+    create_unique_temp_dat(ok_path, sizeof(ok_path),
+                           "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+                           "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+                           "MEMB INCI\n1 1 2\n"
+                           "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+                           "JOINT LOADS\n2 FORCE Z -10.0\nSOLVE\n");
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" >%s 2>&1",
+             STRESS_CLI_PATH, ok_path, STRESS_DEV_NULL);
     CHECK(system(cmd) == 0);
     remove(ok_path);
 }
@@ -491,18 +531,14 @@ static void test_numerical_scaling_and_nonfinite(void) {
     CHECK(stress_solve(mech) == -1);
     stress_free(mech);
 
-    // 3. Non-finite G (POISSON -1.0 rejected at load, and NAN/Inf G rejected at solve)
-    const char* inf_g_path = "/tmp/stress_test_inf_g.dat";
-    FILE* fg = fopen(inf_g_path, "w");
-    CHECK(fg != NULL);
-    fputs("TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON -1.0\n"
-          "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
-          "MEMB INCI\n1 1 2\n"
-          "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n", fg);
-    fclose(fg);
+    // 3. Non-finite G (POISSON -1.0 rejected at load) and non-positive E
+    const char* inf_g_dat =
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON -1.0\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n";
     StressModel* inf_g = stress_create();
-    CHECK(stress_load_dat(inf_g, inf_g_path) == -1);
-    remove(inf_g_path);
+    CHECK(stress_load_buffer(inf_g, inf_g_dat, strlen(inf_g_dat)) == -1);
     stress_free(inf_g);
 
     StressModel* bad_e = stress_create();
@@ -575,16 +611,12 @@ static void test_member_loads_edge_cases(void) {
     stress_free(lin);
 
     // 5. Error cases: unknown type, invalid axis, nonexistent member ID
-    const char* path = "/tmp/stress_test_mload_err.dat";
-    FILE* f = fopen(path, "w");
-    CHECK(f != NULL);
-    fputs("TYPE PLANE GRID\nCONSTANTS E 2.0e7\nJOINT COOR\n1 0 0 SUPPORT\n2 4 0\n"
-          "MEMB INCI\n1 1 2\nMEMBER PROPERTIES\n1 AZ 1 IY 1e-3 IX 1e-3\n"
-          "MEMBER LOADS\n1 FORCE Z BOGUS -1.0\nSOLVE\n", f);
-    fclose(f);
+    const char* bad_mload_dat =
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\nJOINT COOR\n1 0 0 SUPPORT\n2 4 0\n"
+        "MEMB INCI\n1 1 2\nMEMBER PROPERTIES\n1 AZ 1 IY 1e-3 IX 1e-3\n"
+        "MEMBER LOADS\n1 FORCE Z BOGUS -1.0\nSOLVE\n";
     StressModel* bad_type = stress_create();
-    CHECK(stress_load_dat(bad_type, path) == -1);
-    remove(path);
+    CHECK(stress_load_buffer(bad_type, bad_mload_dat, strlen(bad_mload_dat)) == -1);
     stress_free(bad_type);
 
     StressModel* bad_axis = load_from_string(
@@ -610,35 +642,24 @@ static void test_dat_parser_robustness(void) {
     // Long >400 char comment containing SOLVE and digits, STRUCTURE SOLVE TEST title,
     // multi-line CONSTANTS with tabs, PROP before INCI with partial updates,
     // RELE before COOR with THRU and MOMENT X Y shorthand, and repeated load reset.
-    const char* path = "/tmp/stress_test_robust.dat";
-    FILE* f = fopen(path, "w");
-    CHECK(f != NULL);
-    fprintf(f, "STRUCTURE SOLVE TEST\n");
-    fprintf(f, "* ");
-    for (int i = 0; i < 40; i++) fprintf(f, "123 SOLVE ");
-    fprintf(f, "\n");
-    fprintf(f, "type plane grid\n");
-    fprintf(f, "CONSTANTS\n");
-    fprintf(f, "E\t2.0e7 ALL\n");
-    fprintf(f, "G\t8.0e6 ALL\n");
-    fprintf(f, "JOINT RELEASES\n");
-    fprintf(f, "1 MOMENT Y\n");
-    fprintf(f, "2 THRU 3 MOMENT X Y\n");
-    fprintf(f, "MEMBER PROPERTIES\n");
-    fprintf(f, "1 AZ 1.0 IY 1.0e-3\n");
-    fprintf(f, "1 IX 2.0e-3\n");
-    fprintf(f, "2 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n");
-    fprintf(f, "Member Incidences\n");
-    fprintf(f, "1 1 2\n");
-    fprintf(f, "2 2 3\n");
-    fprintf(f, "JOINT COOR\n");
-    fprintf(f, "1 0.0 0.0 SUPPORT\n");
-    fprintf(f, "2 3.0 0.0\n");
-    fprintf(f, "3 6.0 0.0 SUPPORT\n");
-    fprintf(f, "MEMBER LOADS\n");
-    fprintf(f, "1 THRU 2 FORCE Z UNIFORM -2.0\n");
-    fprintf(f, "SOLVE\n");
-    fclose(f);
+    char dat[4096];
+    size_t off = 0;
+    off += (size_t)snprintf(dat + off, sizeof(dat) - off, "STRUCTURE SOLVE TEST\n* ");
+    for (int i = 0; i < 40; i++) {
+        off += (size_t)snprintf(dat + off, sizeof(dat) - off, "123 SOLVE ");
+    }
+    off += (size_t)snprintf(dat + off, sizeof(dat) - off,
+                            "\ntype plane grid\nCONSTANTS\nE\t2.0e7 ALL\nG\t8.0e6 ALL\n"
+                            "JOINT RELEASES\n1 MOMENT Y\n2 THRU 3 MOMENT X Y\n"
+                            "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3\n1 IX 2.0e-3\n"
+                            "2 AZ 1.0 IY 1.0e-3 IX 2.0e-3\n"
+                            "Member Incidences\n1 1 2\n2 2 3\n"
+                            "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 3.0 0.0\n3 6.0 0.0 SUPPORT\n"
+                            "MEMBER LOADS\n1 THRU 2 FORCE Z UNIFORM -2.0\nSOLVE\n");
+    CHECK(off < sizeof(dat));
+
+    char path[256];
+    create_unique_temp_dat(path, sizeof(path), dat);
 
     StressModel* m = stress_create();
     // Pre-populate to verify repeated stress_load_dat resets state
@@ -860,9 +881,101 @@ static void test_api_diagnostics_and_buffer_loading(void) {
     stress_free(m);
 }
 
+static void test_2d_grillage_and_inclined_cantilever(void) {
+    // 1. Orthogonal 2D intersecting grillage: 4 fixed supports at (0,3),(6,3),(3,0),(3,6)
+    //    meeting at free center joint 1 at (3,3) loaded by FORCE Z -40.0
+    StressModel* gr = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n"
+        "1 3.0 3.0\n"
+        "2 0.0 3.0 SUPPORT\n"
+        "3 6.0 3.0 SUPPORT\n"
+        "4 3.0 0.0 SUPPORT\n"
+        "5 3.0 6.0 SUPPORT\n"
+        "MEMB INCI\n"
+        "1 2 1\n"
+        "2 1 3\n"
+        "3 4 1\n"
+        "4 1 5\n"
+        "MEMBER PROPERTIES\n"
+        "1 THRU 4 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT LOADS\n"
+        "1 FORCE Z -40.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(gr) == 0);
+    double E = stress_model_get_E(gr);
+    const double* disp = stress_model_get_displacements(gr);
+    const double* react = stress_model_get_reactions(gr);
+    double expected_w1 = -20.0 * 216.0 / (192.0 * E * 1.0e-3);
+    CHECK(approx(disp[0], expected_w1, 1e-9));
+    CHECK(approx(disp[1], 0.0, 1e-12));
+    CHECK(approx(disp[2], 0.0, 1e-12));
+
+    double sum_rz = 0.0, sum_mx_eq = 0.0, sum_my_eq = 0.0;
+    for (int i = 1; i <= 4; i++) {
+        const Joint* j = stress_model_get_joint(gr, i);
+        double x = stress_joint_get_x(j);
+        double y = stress_joint_get_y(j);
+        double rz = react[i * 3];
+        CHECK(approx(rz, 10.0, 1e-6));
+        sum_rz += rz;
+        sum_mx_eq += react[i * 3 + 1] + y * rz;
+        sum_my_eq += react[i * 3 + 2] - x * rz;
+    }
+    CHECK(approx(sum_rz, 40.0, 1e-6));
+    CHECK(approx(sum_mx_eq, 120.0, 1e-6));
+    CHECK(approx(sum_my_eq, -120.0, 1e-6));
+    stress_free(gr);
+
+    // 2. Inclined cantilever at arbitrary angle (c=0.6, s=0.8, L=5.0)
+    StressModel* inc = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n"
+        "1 1.0 2.0 SUPPORT\n"
+        "2 4.0 6.0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 IY 1.0e-3 IX 2.0e-3\n"
+        "JOINT LOADS\n"
+        "2 FORCE Z -15.0\n"
+        "2 MOMENT X 12.0\n"
+        "2 MOMENT Y 16.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(inc) == 0);
+    E = stress_model_get_E(inc);
+    double G = stress_model_get_G(inc);
+    disp = stress_model_get_displacements(inc);
+    react = stress_model_get_reactions(inc);
+    const double* mf = stress_model_get_member_forces(inc);
+
+    double c = 0.6, s = 0.8, L = 5.0;
+    double expected_w2 = -15.0 * 125.0 / (3.0 * E * 1.0e-3);
+    double theta_xp = 20.0 * L / (G * 2.0e-3);
+    double theta_yp = 15.0 * 25.0 / (2.0 * E * 1.0e-3);
+    double expected_rx = c * theta_xp - s * theta_yp;
+    double expected_ry = s * theta_xp + c * theta_yp;
+    CHECK(approx(disp[3], expected_w2, 1e-9));
+    CHECK(approx(disp[4], expected_rx, 1e-9));
+    CHECK(approx(disp[5], expected_ry, 1e-9));
+
+    CHECK(approx(react[0], 15.0, 1e-6));
+    CHECK(approx(react[1], 48.0, 1e-6));
+    CHECK(approx(react[2], -61.0, 1e-6));
+
+    CHECK(approx(mf[0], 15.0, 1e-6));
+    CHECK(approx(mf[1], -20.0, 1e-6));
+    CHECK(approx(mf[2], -75.0, 1e-6));
+    CHECK(approx(mf[3], -15.0, 1e-6));
+    CHECK(approx(mf[4], 20.0, 1e-6));
+    CHECK(approx(mf[5], 0.0, 1e-6));
+    stress_free(inc);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
+    test_2d_grillage_and_inclined_cantilever();
     test_simply_supported_uniform_load();
     test_member_loads_thru_bounded();
     test_member_loads_edge_cases();
