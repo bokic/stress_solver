@@ -790,12 +790,14 @@ int stress_load_dat(StressModel* model, const char* filename) {
     return rc;
 }
 
-static int solve_system(double* K, double* F, size_t n, double* U) {
+static int solve_banded_spd(double* B, double* F, size_t n, size_t bw, double* U) {
     if (n == 0) return -1;
+    size_t stride = bw + 1;
     for (size_t i = 0; i < n; i++) {
         if (!isfinite(F[i])) return -1;
-        for (size_t j = 0; j < n; j++) {
-            if (!isfinite(K[i * n + j])) return -1;
+        size_t d_max = (i < bw) ? i : bw;
+        for (size_t d = 0; d <= d_max; d++) {
+            if (!isfinite(B[i * stride + d])) return -1;
         }
     }
 
@@ -803,86 +805,65 @@ static int solve_system(double* K, double* F, size_t n, double* U) {
     if (!scale) return -1;
 
     for (size_t i = 0; i < n; i++) {
-        double d = K[i * n + i];
-        if (d > 0.0) {
-            scale[i] = sqrt(d);
-        } else {
-            double row_max = 0.0;
-            for (size_t j = 0; j < n; j++) {
-                double v = fabs(K[i * n + j]);
-                if (v > row_max) row_max = v;
-            }
-            if (row_max == 0.0) {
-                free(scale);
-                return -1;
-            }
-            scale[i] = sqrt(row_max);
+        double diag = B[i * stride];
+        if (!isfinite(diag) || diag <= 0.0) {
+            free(scale);
+            return -1;
         }
+        scale[i] = sqrt(diag);
     }
 
-    double max_scaled = 0.0;
     for (size_t i = 0; i < n; i++) {
         F[i] /= scale[i];
-        for (size_t j = 0; j < n; j++) {
-            double v = K[i * n + j] / (scale[i] * scale[j]);
-            K[i * n + j] = v;
-            double av = fabs(v);
-            if (av > max_scaled) max_scaled = av;
+        size_t d_max = (i < bw) ? i : bw;
+        for (size_t d = 0; d <= d_max; d++) {
+            B[i * stride + d] /= (scale[i] * scale[i - d]);
         }
     }
-    if (!isfinite(max_scaled) || max_scaled == 0.0) {
-        free(scale);
-        return -1;
-    }
-    double tol = 1e-12 * max_scaled;
 
-    // Gaussian Elimination with Partial Pivoting
+    // In-place Cholesky factorization: A_scaled = L * L^T
     for (size_t i = 0; i < n; i++) {
-        // Pivot
-        size_t pivot = i;
-        for (size_t j = i + 1; j < n; j++) {
-            if (fabs(K[j * n + i]) > fabs(K[pivot * n + i])) pivot = j;
+        size_t j_min = (i > bw) ? (i - bw) : 0;
+        for (size_t j = j_min; j < i; j++) {
+            double sum = B[i * stride + (i - j)];
+            for (size_t k = j_min; k < j; k++) {
+                sum -= B[i * stride + (i - k)] * B[j * stride + (j - k)];
+            }
+            B[i * stride + (i - j)] = sum / B[j * stride];
         }
-        double piv = K[pivot * n + i];
-        if (!isfinite(piv) || fabs(piv) <= tol) {
+        double diag_sum = B[i * stride];
+        for (size_t k = j_min; k < i; k++) {
+            double lik = B[i * stride + (i - k)];
+            diag_sum -= lik * lik;
+        }
+        if (!isfinite(diag_sum) || diag_sum <= 1e-12) {
             free(scale);
             return -1;
         }
-        // Swap rows
-        if (pivot != i) {
-            for (size_t k = i; k < n; k++) {
-                double temp = K[i * n + k];
-                K[i * n + k] = K[pivot * n + k];
-                K[pivot * n + k] = temp;
-            }
-            double temp_f = F[i];
-            F[i] = F[pivot];
-            F[pivot] = temp_f;
-        }
+        B[i * stride] = sqrt(diag_sum);
+    }
 
-        // Eliminate
-        for (size_t j = i + 1; j < n; j++) {
-            double factor = K[j * n + i] / K[i * n + i];
-            F[j] -= factor * F[i];
-            for (size_t k = i; k < n; k++) {
-                K[j * n + k] -= factor * K[i * n + k];
-            }
+    // Forward substitution: L * y = F_scaled
+    for (size_t i = 0; i < n; i++) {
+        double sum = F[i];
+        size_t j_min = (i > bw) ? (i - bw) : 0;
+        for (size_t j = j_min; j < i; j++) {
+            sum -= B[i * stride + (i - j)] * U[j];
         }
+        U[i] = sum / B[i * stride];
     }
-    // Back substitution
-    for (size_t i = n; i > 0; i--) {
-        size_t idx = i - 1;
-        double sum = 0;
-        for (size_t j = idx + 1; j < n; j++) {
-            sum += K[idx * n + j] * U[j];
+
+    // Backward substitution: L^T * U_scaled = y
+    for (size_t ii = n; ii > 0; ii--) {
+        size_t i = ii - 1;
+        double sum = U[i];
+        size_t j_max = (i + bw < n) ? (i + bw) : (n - 1);
+        for (size_t j = i + 1; j <= j_max; j++) {
+            sum -= B[j * stride + (j - i)] * U[j];
         }
-        double diag = K[idx * n + idx];
-        if (!isfinite(diag) || fabs(diag) <= tol) {
-            free(scale);
-            return -1;
-        }
-        U[idx] = (F[idx] - sum) / diag;
+        U[i] = sum / B[i * stride];
     }
+
     for (size_t i = 0; i < n; i++) {
         U[i] /= scale[i];
         if (!isfinite(U[i])) {
@@ -1041,20 +1022,34 @@ int stress_solve(StressModel* model) {
         return -1;
     }
     size_t dofs = (size_t)n * 3;
-    if (dofs > SIZE_MAX / dofs) {
-        set_error(model, STRESS_ERR_NOMEM, "Model too large");
+
+    // Map global DOFs to reduced free DOFs
+    size_t* dof_map = malloc(dofs * sizeof(size_t));
+    if (!dof_map) {
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating DOF map");
         return -1;
     }
-    double* K = calloc(dofs * dofs, sizeof(double));
-    double* F = calloc(dofs, sizeof(double));
-    if (!K || !F) {
-        free(K);
-        free(F);
-        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating global system");
+    size_t num_free = 0;
+    for (int i = 0; i < n; i++) {
+        size_t base_dof = (size_t)i * 3;
+        if (!model->joints[i].is_support) {
+            dof_map[base_dof]     = num_free++;
+            dof_map[base_dof + 1] = num_free++;
+            dof_map[base_dof + 2] = num_free++;
+        } else {
+            dof_map[base_dof]     = strstr(model->joints[i].releases, "FZ") ? num_free++ : SIZE_MAX;
+            dof_map[base_dof + 1] = strstr(model->joints[i].releases, "MX") ? num_free++ : SIZE_MAX;
+            dof_map[base_dof + 2] = strstr(model->joints[i].releases, "MY") ? num_free++ : SIZE_MAX;
+        }
+    }
+    if (num_free == 0) {
+        set_error(model, STRESS_ERR_SINGULAR, "No free degrees of freedom");
+        free(dof_map);
         return -1;
     }
 
-    // Assembly
+    // Validate members and compute reduced half-bandwidth
+    size_t bw = 0;
     for (int i = 0; i < model->num_members; i++) {
         Member m = model->members[i];
         int idx1 = find_joint_index(model, m.j1_id);
@@ -1062,23 +1057,65 @@ int stress_solve(StressModel* model) {
         if (idx1 < 0 || idx2 < 0) {
             set_error(model, STRESS_ERR_MISSING_REF,
                       "Member %d references missing joint (%d or %d)", m.id, m.j1_id, m.j2_id);
-            free(K); free(F);
+            free(dof_map);
             return -1;
         }
         const Joint* j1 = &model->joints[idx1];
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
-        double L = sqrt(dx*dx + dy*dy);
+        double L = sqrt(dx * dx + dy * dy);
         if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
             !isfinite(L) || L <= 1e-12 || !isfinite(m.az) || m.az < 0.0 ||
             (m.az > 0.0 && model->G <= 0.0) || !isfinite(m.iy) || m.iy < 0.0 ||
             !isfinite(m.ix) || m.ix < 0.0) {
             set_error(model, STRESS_ERR_GEOMETRY,
                       "Invalid geometry or properties for member %d", m.id);
-            free(K); free(F);
+            free(dof_map);
             return -1;
         }
+        size_t s_idx1 = (size_t)idx1;
+        size_t s_idx2 = (size_t)idx2;
+        size_t dof_idx[6] = {s_idx1*3, s_idx1*3+1, s_idx1*3+2, s_idx2*3, s_idx2*3+1, s_idx2*3+2};
+        for (int r = 0; r < 6; r++) {
+            size_t fr = dof_map[dof_idx[r]];
+            if (fr == SIZE_MAX) continue;
+            for (int col = 0; col < 6; col++) {
+                size_t fc = dof_map[dof_idx[col]];
+                if (fc != SIZE_MAX && fr >= fc && (fr - fc) > bw) {
+                    bw = fr - fc;
+                }
+            }
+        }
+    }
+
+    size_t stride = bw + 1;
+    if (num_free > SIZE_MAX / stride) {
+        set_error(model, STRESS_ERR_NOMEM, "Banded system too large");
+        free(dof_map);
+        return -1;
+    }
+
+    double* B = calloc(num_free * stride, sizeof(double));
+    double* F = calloc(dofs, sizeof(double));
+    double* F_sub = calloc(num_free, sizeof(double));
+    double* U_sub = calloc(num_free, sizeof(double));
+    if (!B || !F || !F_sub || !U_sub) {
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating banded system");
+        free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+        return -1;
+    }
+
+    // Direct banded assembly into reduced lower-band B
+    for (int i = 0; i < model->num_members; i++) {
+        Member m = model->members[i];
+        int idx1 = find_joint_index(model, m.j1_id);
+        int idx2 = find_joint_index(model, m.j2_id);
+        const Joint* j1 = &model->joints[idx1];
+        const Joint* j2 = &model->joints[idx2];
+        double dx = j2->x - j1->x;
+        double dy = j2->y - j1->y;
+        double L = sqrt(dx * dx + dy * dy);
         double c = dx / L;
         double s = dy / L;
 
@@ -1087,18 +1124,38 @@ int stress_solve(StressModel* model) {
 
         double T[6][6] = {0};
         double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
-        for(int r=0; r<3; r++) for(int col=0; col<3; col++) { T[r][col] = Tn[r][col]; T[r+3][col+3] = Tn[r][col]; }
-
-        // kg = T' * kl * T
+        for (int r = 0; r < 3; r++) {
+            for (int col = 0; col < 3; col++) {
+                T[r][col] = Tn[r][col];
+                T[r + 3][col + 3] = Tn[r][col];
+            }
+        }
         double temp[6][6] = {0};
-        for(int r=0; r<6; r++) for(int col=0; col<6; col++) for(int k=0; k<6; k++) temp[r][col] += kl[r][k] * T[k][col];
+        for (int r = 0; r < 6; r++) {
+            for (int col = 0; col < 6; col++) {
+                for (int k = 0; k < 6; k++) temp[r][col] += kl[r][k] * T[k][col];
+            }
+        }
         double kg[6][6] = {0};
-        for(int r=0; r<6; r++) for(int col=0; col<6; col++) for(int k=0; k<6; k++) kg[r][col] += T[k][r] * temp[k][col];
+        for (int r = 0; r < 6; r++) {
+            for (int col = 0; col < 6; col++) {
+                for (int k = 0; k < 6; k++) kg[r][col] += T[k][r] * temp[k][col];
+            }
+        }
 
         size_t s_idx1 = (size_t)idx1;
         size_t s_idx2 = (size_t)idx2;
-        size_t dof_idx[] = {s_idx1*3, s_idx1*3+1, s_idx1*3+2, s_idx2*3, s_idx2*3+1, s_idx2*3+2};
-        for(int r=0; r<6; r++) for(int col=0; col<6; col++) K[dof_idx[r]*dofs + dof_idx[col]] += kg[r][col];
+        size_t dof_idx[6] = {s_idx1*3, s_idx1*3+1, s_idx1*3+2, s_idx2*3, s_idx2*3+1, s_idx2*3+2};
+        for (int r = 0; r < 6; r++) {
+            size_t fr = dof_map[dof_idx[r]];
+            if (fr == SIZE_MAX) continue;
+            for (int col = 0; col < 6; col++) {
+                size_t fc = dof_map[dof_idx[col]];
+                if (fc != SIZE_MAX && fc <= fr) {
+                    B[fr * stride + (fr - fc)] += kg[r][col];
+                }
+            }
+        }
     }
 
     // Loads
@@ -1107,18 +1164,18 @@ int stress_solve(StressModel* model) {
         if (idx < 0) {
             set_error(model, STRESS_ERR_MISSING_REF,
                       "Joint load references missing joint %d", model->joint_loads[i].jid);
-            free(K); free(F);
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         char type = model->joint_loads[i].type;
         char axis = model->joint_loads[i].axis;
-        if (type == 'F' && axis == 'Z') F[idx*3] += model->joint_loads[i].magnitude;
-        else if (type == 'M' && axis == 'X') F[idx*3+1] += model->joint_loads[i].magnitude;
-        else if (type == 'M' && axis == 'Y') F[idx*3+2] += model->joint_loads[i].magnitude;
+        if (type == 'F' && axis == 'Z') F[(size_t)idx * 3] += model->joint_loads[i].magnitude;
+        else if (type == 'M' && axis == 'X') F[(size_t)idx * 3 + 1] += model->joint_loads[i].magnitude;
+        else if (type == 'M' && axis == 'Y') F[(size_t)idx * 3 + 2] += model->joint_loads[i].magnitude;
         else {
             set_error(model, STRESS_ERR_LOAD,
                       "Unsupported plane-grid joint load (%c, %c)", type, axis);
-            free(K); free(F);
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
     }
@@ -1128,34 +1185,23 @@ int stress_solve(StressModel* model) {
         if (midx < 0) {
             set_error(model, STRESS_ERR_MISSING_REF,
                       "Member load references missing member %d", ml.mid);
-            free(K); free(F);
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         Member* m = &model->members[midx];
         if (ml.axis != 'Z') {
             set_error(model, STRESS_ERR_LOAD,
                       "Unsupported member load axis '%c' on member %d", ml.axis, ml.mid);
-            free(K); free(F);
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         int idx1 = find_joint_index(model, m->j1_id);
         int idx2 = find_joint_index(model, m->j2_id);
-        if (idx1 < 0 || idx2 < 0) {
-            set_error(model, STRESS_ERR_MISSING_REF,
-                      "Member %d references missing joint", m->id);
-            free(K); free(F);
-            return -1;
-        }
         const Joint* j1 = &model->joints[idx1];
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
-        double L = sqrt(dx*dx + dy*dy);
-        if (!isfinite(L) || L <= 1e-12) {
-            set_error(model, STRESS_ERR_GEOMETRY, "Zero-length member %d", m->id);
-            free(K); free(F);
-            return -1;
-        }
+        double L = sqrt(dx * dx + dy * dy);
         double c = dx / L;
         double s = dy / L;
         double phi = (m->az > 0.0) ? (12.0 * model->E * m->iy / (model->G * m->az * L * L)) : 0.0;
@@ -1163,89 +1209,62 @@ int stress_solve(StressModel* model) {
         if (compute_member_load_fef(&ml, L, phi, fef_l) != 0) {
             set_error(model, STRESS_ERR_LOAD,
                       "Invalid member load parameters on member %d", ml.mid);
-            free(K); free(F);
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
         for (int k = 0; k < 3; k++) {
             for (int d = 0; d < 3; d++) {
-                F[idx1*3+d] += Tn[k][d] * fef_l[k];
-                F[idx2*3+d] += Tn[k][d] * fef_l[k+3];
+                F[(size_t)idx1 * 3 + (size_t)d] += Tn[k][d] * fef_l[k];
+                F[(size_t)idx2 * 3 + (size_t)d] += Tn[k][d] * fef_l[k + 3];
             }
         }
     }
 
-    // Boundary Conditions & Solution
-    size_t* free_dofs = malloc(dofs * sizeof(size_t));
-    if (!free_dofs) {
-        free(K); free(F);
-        return -1;
-    }
-    size_t num_free = 0;
-    for (int i = 0; i < n; i++) {
-        size_t base_dof = (size_t)i * 3;
-        if (!model->joints[i].is_support) {
-            free_dofs[num_free++] = base_dof;
-            free_dofs[num_free++] = base_dof + 1;
-            free_dofs[num_free++] = base_dof + 2;
-        } else {
-            if (strstr(model->joints[i].releases, "FZ")) free_dofs[num_free++] = base_dof;
-            if (strstr(model->joints[i].releases, "MX")) free_dofs[num_free++] = base_dof + 1;
-            if (strstr(model->joints[i].releases, "MY")) free_dofs[num_free++] = base_dof + 2;
-        }
+    for (size_t d = 0; d < dofs; d++) {
+        if (dof_map[d] != SIZE_MAX) F_sub[dof_map[d]] = F[d];
     }
 
-    if (num_free == 0 || num_free > SIZE_MAX / num_free) {
-        set_error(model, STRESS_ERR_SINGULAR, "No free degrees of freedom or system too large");
-        free(K); free(F); free(free_dofs);
-        return -1;
-    }
-
-    double* K_sub = calloc(num_free * num_free, sizeof(double));
-    double* F_sub = calloc(num_free, sizeof(double));
-    double* U_sub = calloc(num_free, sizeof(double));
-    if (!K_sub || !F_sub || !U_sub) {
-        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating reduced system");
-        free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
-        return -1;
-    }
-    for(size_t r=0; r<num_free; r++) {
-        F_sub[r] = F[free_dofs[r]];
-        for(size_t col=0; col<num_free; col++) K_sub[r*num_free + col] = K[free_dofs[r]*dofs + free_dofs[col]];
-    }
-
-    if (solve_system(K_sub, F_sub, num_free, U_sub) != 0) {
+    if (solve_banded_spd(B, F_sub, num_free, bw, U_sub) != 0) {
         set_error(model, STRESS_ERR_SINGULAR, "Stiffness matrix is singular or ill-conditioned");
-        free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+        free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
         return -1;
     }
 
     model->displacements = calloc(dofs, sizeof(double));
     model->reactions = calloc(dofs, sizeof(double));
     if (!model->displacements || !model->reactions) {
-        free(model->displacements); model->displacements = NULL;
-        free(model->reactions); model->reactions = NULL;
-        free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+        invalidate_results(model);
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating results");
+        free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
         return -1;
     }
-    for(size_t i=0; i<num_free; i++) model->displacements[free_dofs[i]] = U_sub[i];
+    for (size_t d = 0; d < dofs; d++) {
+        if (dof_map[d] != SIZE_MAX) model->displacements[d] = U_sub[dof_map[d]];
+    }
 
-    for(size_t r=0; r<dofs; r++) {
-        double r_sum = 0;
-        for(size_t col=0; col<dofs; col++) r_sum += K[r*dofs+col] * model->displacements[col];
-        model->reactions[r] = r_sum - F[r];
+    // Subtract joint loads first so element-by-element sum of T^T * f_l gives exact reactions
+    for (int i = 0; i < model->num_joint_loads; i++) {
+        int idx = find_joint_index(model, model->joint_loads[i].jid);
+        char type = model->joint_loads[i].type;
+        char axis = model->joint_loads[i].axis;
+        if (type == 'F' && axis == 'Z') model->reactions[(size_t)idx * 3] -= model->joint_loads[i].magnitude;
+        else if (type == 'M' && axis == 'X') model->reactions[(size_t)idx * 3 + 1] -= model->joint_loads[i].magnitude;
+        else if (type == 'M' && axis == 'Y') model->reactions[(size_t)idx * 3 + 2] -= model->joint_loads[i].magnitude;
     }
 
     if (model->num_members > 0) {
         if ((size_t)model->num_members > SIZE_MAX / 6) {
             invalidate_results(model);
-            free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+            set_error(model, STRESS_ERR_NOMEM, "Too many members");
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         model->member_forces = calloc((size_t)model->num_members * 6, sizeof(double));
         if (!model->member_forces) {
             invalidate_results(model);
-            free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+            set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member forces");
+            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         for (int i = 0; i < model->num_members; i++) {
@@ -1297,10 +1316,20 @@ int stress_solve(StressModel* model) {
             for (int k = 0; k < 6; k++) {
                 model->member_forces[(size_t)i * 6 + (size_t)k] = f_l[k];
             }
+            for (int d = 0; d < 3; d++) {
+                for (int k = 0; k < 3; k++) {
+                    model->reactions[(size_t)idx1 * 3 + (size_t)d] += Tn[k][d] * f_l[k];
+                    model->reactions[(size_t)idx2 * 3 + (size_t)d] += Tn[k][d] * f_l[k + 3];
+                }
+            }
         }
     }
 
-    free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
+    for (size_t d = 0; d < dofs; d++) {
+        if (dof_map[d] != SIZE_MAX) model->reactions[d] = 0.0;
+    }
+
+    free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
     return 0;
 }
 

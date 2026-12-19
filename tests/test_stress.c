@@ -972,10 +972,78 @@ static void test_2d_grillage_and_inclined_cantilever(void) {
     stress_free(inc);
 }
 
+static void test_large_2d_grillage_equilibrium(void) {
+    const int N = 15; // 15x15 = 225 joints, 675 DOFs
+    StressModel* m = stress_create();
+    CHECK(m != NULL);
+    CHECK(stress_model_set_type(m, "PLANE GRID") == 0);
+    CHECK(stress_model_set_E(m, 2.0e7) == 0);
+    CHECK(stress_model_set_G(m, 2.0e7 / 2.5) == 0);
+
+    for (int iy = 0; iy < N; iy++) {
+        for (int ix = 0; ix < N; ix++) {
+            int id = iy * N + ix + 1;
+            int is_edge = (ix == 0 || ix == N - 1 || iy == 0 || iy == N - 1);
+            const char* rel = (is_edge && id > 1) ? "MXMY" : NULL;
+            CHECK(stress_model_add_joint(m, id, (double)ix * 2.0, (double)iy * 2.0,
+                                         is_edge, rel) == 0);
+        }
+    }
+    int mid = 1;
+    for (int iy = 0; iy < N; iy++) {
+        for (int ix = 0; ix < N; ix++) {
+            int id = iy * N + ix + 1;
+            if (ix + 1 < N) {
+                CHECK(stress_model_add_member(m, mid++, id, id + 1, 0.0, 1.0e-3, 1.0e-3) == 0);
+            }
+            if (iy + 1 < N) {
+                CHECK(stress_model_add_member(m, mid++, id, id + N, 0.0, 1.0e-3, 1.0e-3) == 0);
+            }
+        }
+    }
+
+    double sum_fz_load = 0.0, sum_xfz = 0.0, sum_yfz = 0.0;
+    for (int iy = 1; iy < N - 1; iy++) {
+        for (int ix = 1; ix < N - 1; ix++) {
+            int id = iy * N + ix + 1;
+            double fz = -5.0;
+            CHECK(stress_model_add_joint_load(m, id, 'Z', fz) == 0);
+            sum_fz_load += fz;
+            sum_xfz += ((double)ix * 2.0) * fz;
+            sum_yfz += ((double)iy * 2.0) * fz;
+        }
+    }
+
+    CHECK(stress_solve(m) == 0);
+    const double* react = stress_model_get_reactions(m);
+    double sum_rz = 0.0, sum_mx_eq = 0.0, sum_my_eq = 0.0;
+    for (int i = 0; i < N * N; i++) {
+        const Joint* j = stress_model_get_joint(m, i);
+        double x = stress_joint_get_x(j);
+        double y = stress_joint_get_y(j);
+        double rz = react[i * 3];
+        double mx = react[i * 3 + 1];
+        double my = react[i * 3 + 2];
+        if (!stress_joint_get_is_support(j)) {
+            CHECK(rz == 0.0 && mx == 0.0 && my == 0.0);
+        } else if (strcmp(stress_joint_get_releases(j), "MXMY") == 0) {
+            CHECK(mx == 0.0 && my == 0.0);
+        }
+        sum_rz += rz;
+        sum_mx_eq += mx + y * rz;
+        sum_my_eq += my - x * rz;
+    }
+    CHECK(approx(sum_rz, -sum_fz_load, 1e-4));
+    CHECK(approx(sum_mx_eq, -sum_yfz, 1e-3));
+    CHECK(approx(sum_my_eq, sum_xfz, 1e-3));
+    stress_free(m);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
     test_2d_grillage_and_inclined_cantilever();
+    test_large_2d_grillage_equilibrium();
     test_simply_supported_uniform_load();
     test_member_loads_thru_bounded();
     test_member_loads_edge_cases();
