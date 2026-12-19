@@ -18,16 +18,9 @@ static int approx(double a, double b, double tol) {
 }
 
 static StressModel* load_from_string(const char* content) {
-    const char* path = "/tmp/stress_test_tmp.dat";
-    FILE* f = fopen(path, "w");
-    CHECK(f != NULL);
-    fputs(content, f);
-    fclose(f);
-
     StressModel* m = stress_create();
     CHECK(m != NULL);
-    CHECK(stress_load_dat(m, path) == 0);
-    remove(path);
+    CHECK(stress_load_buffer(m, content, strlen(content)) == 0);
     return m;
 }
 
@@ -517,10 +510,10 @@ static void test_numerical_scaling_and_nonfinite(void) {
     CHECK(stress_model_add_joint(bad_e, 1, 0.0, 0.0, 1, NULL) == 0);
     CHECK(stress_model_add_joint(bad_e, 2, 4.0, 0.0, 0, NULL) == 0);
     CHECK(stress_model_add_member(bad_e, 1, 1, 2, 1.0, 1.0e-3, 1.0e-3) == 0);
-    CHECK(stress_model_set_E(bad_e, 0.0) == 0);
+    CHECK(stress_model_set_E(bad_e, 0.0) == -1);
+    CHECK(stress_model_get_last_error(bad_e) == STRESS_ERR_MATERIAL);
     CHECK(stress_solve(bad_e) == -1);
-    CHECK(stress_model_set_E(bad_e, -2.0e7) == 0);
-    CHECK(stress_solve(bad_e) == -1);
+    CHECK(stress_model_get_last_error(bad_e) == STRESS_ERR_MATERIAL);
     stress_free(bad_e);
 }
 
@@ -791,6 +784,82 @@ static void test_member_end_forces(void) {
     stress_free(lg);
 }
 
+static void test_api_diagnostics_and_buffer_loading(void) {
+    // 1. Stream loading via tmpfile()
+    FILE* tf = tmpfile();
+    CHECK(tf != NULL);
+    fputs("TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+          "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+          "MEMB INCI\n1 1 2\n"
+          "MEMBER PROPERTIES\n1 IY 1.0e-3 IX 1.0e-3\n"
+          "JOINT LOADS\n2 FORCE Z -10.0\nSOLVE\n", tf);
+    rewind(tf);
+    StressModel* sm = stress_create();
+    CHECK(stress_load_stream(sm, tf) == 0);
+    fclose(tf);
+    CHECK(stress_solve(sm) == 0);
+    CHECK(stress_model_get_last_error(sm) == STRESS_OK);
+    stress_free(sm);
+
+    // 2. IO error
+    StressModel* m = stress_create();
+    CHECK(stress_load_dat(m, "/tmp/nonexistent_stress_xyz_999.dat") == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_IO);
+    CHECK(strlen(stress_model_get_last_error_msg(m)) > 0);
+    CHECK(strcmp(stress_strerror(STRESS_ERR_SINGULAR), "Singular stiffness matrix") == 0);
+
+    // 3. Syntax error with line number in buffer
+    const char* bad_syn = "TYPE PLANE GRID\nJOINT COOR\n1 0 0 SUPPORT\nMEMB INCI\n1 1 2\n"
+                          "MEMBER LOADS\n1 THRU\nSOLVE\n";
+    CHECK(stress_load_buffer(m, bad_syn, strlen(bad_syn)) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_SYNTAX);
+    CHECK(strstr(stress_model_get_last_error_msg(m), "7") != NULL);
+
+    // 4. Duplicate IDs in buffer and mutators
+    const char* dup_j = "JOINT COOR\n1 0 0 SUPPORT\n1 1 0\nSOLVE\n";
+    CHECK(stress_load_buffer(m, dup_j, strlen(dup_j)) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_DUPLICATE_ID);
+
+    const char* dup_m = "JOINT COOR\n1 0 0 SUPPORT\n2 1 0\nMEMB INCI\n1 1 2\n1 1 2\nSOLVE\n";
+    CHECK(stress_load_buffer(m, dup_m, strlen(dup_m)) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_DUPLICATE_ID);
+
+    CHECK(stress_model_add_joint(m, 1, 0.0, 0.0, 1, "MX MY") == 0);
+    CHECK(strcmp(stress_joint_get_releases(stress_model_get_joint(m, 0)), "MXMY") == 0);
+    CHECK(stress_model_add_joint(m, 1, 1.0, 0.0, 0, NULL) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_DUPLICATE_ID);
+    CHECK(stress_model_add_joint(m, 2, 1.0, 0.0, 0, "BOGUS") == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_INVALID_ARG);
+    CHECK(stress_model_add_joint(m, 2, 1.0, 0.0, 0, NULL) == 0);
+    CHECK(stress_model_add_member(m, 1, 1, 2, 0.0, 1.0e-3, 1.0e-3) == 0);
+    CHECK(stress_model_add_member(m, 1, 1, 2, 0.0, 1.0e-3, 1.0e-3) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_DUPLICATE_ID);
+
+    // 5. Solver error codes
+    CHECK(stress_model_set_E(m, 2.0e7) == 0);
+    CHECK(stress_model_set_type(m, "PLANE FRAME") == 0);
+    CHECK(stress_solve(m) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_UNSUPPORTED_TYPE);
+
+    CHECK(stress_model_set_type(m, "PLANE GRID") == 0);
+    CHECK(stress_model_add_joint(m, 3, 2.0, 0.0, 0, NULL) == 0);
+    CHECK(stress_model_add_member(m, 2, 2, 99, 0.0, 1.0e-3, 1.0e-3) == 0);
+    CHECK(stress_solve(m) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_MISSING_REF);
+
+    CHECK(stress_model_update_member(m, 1, 2, 2, 3, 0.0, 1.0e-3, 1.0e-3) == 0);
+    CHECK(stress_model_update_joint(m, 2, 3, 1.0, 0.0, 0, NULL) == 0); // zero length
+    CHECK(stress_solve(m) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_GEOMETRY);
+
+    CHECK(stress_model_update_joint(m, 2, 3, 2.0, 0.0, 0, NULL) == 0);
+    CHECK(stress_model_add_joint_load(m, 3, 'Z', -10.0) == 0);
+    CHECK(stress_solve(m) == -1); // G == 0 -> singular torsion
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_SINGULAR);
+
+    stress_free(m);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -799,6 +868,7 @@ int main(void) {
     test_member_loads_edge_cases();
     test_timoshenko_shear_area_az();
     test_member_end_forces();
+    test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();
     test_error_cases();

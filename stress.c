@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 #define MAX_LINE 256
 
@@ -60,6 +61,9 @@ struct StressModel {
     double* displacements; // Array of 3*num_joints
     double* reactions;     // Array of 3*num_joints
     double* member_forces; // Array of 6*num_members: [Fz1, Mx1, My1, Fz2, Mx2, My2]
+
+    StressError last_error;
+    char last_error_msg[160];
 };
 
 StressModel* stress_create(void) {
@@ -150,6 +154,56 @@ static int parse_mload_type(const char* s, char* out_type) {
     return -1;
 }
 
+static void clear_error(StressModel* model) {
+    if (!model) return;
+    model->last_error = STRESS_OK;
+    model->last_error_msg[0] = '\0';
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void set_error(StressModel* model, StressError err, const char* fmt, ...) {
+    if (!model) return;
+    model->last_error = err;
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(model->last_error_msg, sizeof(model->last_error_msg), fmt, ap);
+        va_end(ap);
+    } else {
+        snprintf(model->last_error_msg, sizeof(model->last_error_msg), "%s", stress_strerror(err));
+    }
+}
+
+const char* stress_strerror(StressError err) {
+    switch (err) {
+        case STRESS_OK: return "OK";
+        case STRESS_ERR_INVALID_ARG: return "Invalid argument";
+        case STRESS_ERR_NOMEM: return "Out of memory";
+        case STRESS_ERR_IO: return "I/O error";
+        case STRESS_ERR_SYNTAX: return "Syntax error";
+        case STRESS_ERR_UNSUPPORTED_TYPE: return "Unsupported model type";
+        case STRESS_ERR_DUPLICATE_ID: return "Duplicate entity ID";
+        case STRESS_ERR_MISSING_REF: return "Missing referenced joint or member";
+        case STRESS_ERR_GEOMETRY: return "Invalid geometry";
+        case STRESS_ERR_MATERIAL: return "Invalid material constants";
+        case STRESS_ERR_LOAD: return "Invalid load definition";
+        case STRESS_ERR_SINGULAR: return "Singular stiffness matrix";
+    }
+    return "Unknown error";
+}
+
+StressError stress_model_get_last_error(const StressModel* model) {
+    return model ? model->last_error : STRESS_ERR_INVALID_ARG;
+}
+
+const char* stress_model_get_last_error_msg(const StressModel* model) {
+    if (!model) return "Invalid argument";
+    if (model->last_error_msg[0] != '\0') return model->last_error_msg;
+    return stress_strerror(model->last_error);
+}
+
 static void invalidate_results(StressModel* model) {
     if (!model) return;
     free(model->displacements);
@@ -172,27 +226,58 @@ static void reset_model(StressModel* model) {
     model->type[0] = '\0';
 }
 
-static int read_line_dyn(FILE* f, char** buf, size_t* cap) {
+typedef struct {
+    FILE* stream;
+    const char* buffer;
+    size_t length;
+    size_t pos;
+} LineSource;
+
+static int read_line_dyn(LineSource* src, char** buf, size_t* cap) {
     if (!*buf) {
         *cap = MAX_LINE;
         *buf = malloc(*cap);
         if (!*buf) return -1;
     }
-    size_t len = 0;
-    (*buf)[0] = '\0';
-    while (fgets(*buf + len, (int)(*cap - len), f)) {
-        len += strlen(*buf + len);
-        if (len > 0 && (*buf)[len - 1] == '\n') return 1;
-        if (feof(f)) return 1;
-        if (*cap >= (size_t)1048576) return -1;
-        size_t new_cap = (*cap) * 2;
+    if (src->stream) {
+        size_t len = 0;
+        (*buf)[0] = '\0';
+        while (fgets(*buf + len, (int)(*cap - len), src->stream)) {
+            len += strlen(*buf + len);
+            if (len > 0 && (*buf)[len - 1] == '\n') return 1;
+            if (feof(src->stream)) return 1;
+            if (*cap >= (size_t)1048576) return -1;
+            size_t new_cap = (*cap) * 2;
+            if (new_cap > (size_t)1048576) new_cap = (size_t)1048576;
+            char* tmp = realloc(*buf, new_cap);
+            if (!tmp) return -1;
+            *buf = tmp;
+            *cap = new_cap;
+        }
+        return (len > 0) ? 1 : 0;
+    }
+    if (src->pos >= src->length) return 0;
+    size_t start = src->pos;
+    while (src->pos < src->length && src->buffer[src->pos] != '\n') {
+        src->pos++;
+    }
+    size_t line_len = src->pos - start;
+    if (src->pos < src->length && src->buffer[src->pos] == '\n') {
+        src->pos++;
+    }
+    if (line_len >= (size_t)1048576) return -1;
+    if (line_len + 1 > *cap) {
+        size_t new_cap = *cap;
+        while (new_cap < line_len + 1) new_cap *= 2;
         if (new_cap > (size_t)1048576) new_cap = (size_t)1048576;
         char* tmp = realloc(*buf, new_cap);
         if (!tmp) return -1;
         *buf = tmp;
         *cap = new_cap;
     }
-    return (len > 0) ? 1 : 0;
+    memcpy(*buf, src->buffer + start, line_len);
+    (*buf)[line_len] = '\0';
+    return 1;
 }
 
 typedef struct {
@@ -247,17 +332,19 @@ static void append_release_tag(char* rel, size_t cap, const char* tag) {
     }
 }
 
-int stress_load_dat(StressModel* model, const char* filename) {
-    if (!model || !filename) return -1;
-    FILE* f = fopen(filename, "r");
-    if (!f) return -1;
+static int find_joint_index(const StressModel* model, int jid);
+static int find_member_index(const StressModel* model, int mid);
+
+static int stress_load_internal(StressModel* model, LineSource* src) {
     reset_model(model);
+    clear_error(model);
 
     char* line = NULL;
     size_t line_cap = 0;
     char section[64] = "";
     int has_E = 0, has_G = 0, has_nu = 0;
     double nu = 0.2;
+    int line_no = 0;
 
     PropRule* prop_rules = NULL;
     int num_prop_rules = 0, max_prop_rules = 0;
@@ -268,7 +355,8 @@ int stress_load_dat(StressModel* model, const char* filename) {
 
     int rc = 0;
     int rstat;
-    while ((rstat = read_line_dyn(f, &line, &line_cap)) > 0) {
+    while ((rstat = read_line_dyn(src, &line, &line_cap)) > 0) {
+        line_no++;
         trim(line);
         if (line[0] == 0 || line[0] == '*') continue;
 
@@ -320,6 +408,11 @@ int stress_load_dat(StressModel* model, const char* filename) {
         if (strcmp(section, "COOR") == 0) {
             Joint j = {0};
             if (sscanf(line, "%d %lf %lf", &j.id, &j.x, &j.y) >= 3) {
+                if (find_joint_index(model, j.id) >= 0) {
+                    set_error(model, STRESS_ERR_DUPLICATE_ID,
+                              "Duplicate joint ID %d on line %d", j.id, line_no);
+                    rc = -1; break;
+                }
                 const char* p = line;
                 char tok[64];
                 while (next_token(&p, tok, sizeof(tok))) {
@@ -327,6 +420,7 @@ int stress_load_dat(StressModel* model, const char* filename) {
                 }
                 if (ensure_capacity((void**)&model->joints, &model->max_joints,
                                     model->num_joints, sizeof(Joint)) != 0) {
+                    set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joints");
                     rc = -1; break;
                 }
                 model->joints[model->num_joints++] = j;
@@ -334,8 +428,14 @@ int stress_load_dat(StressModel* model, const char* filename) {
         } else if (strcmp(section, "INCI") == 0) {
             Member m = {0};
             if (sscanf(line, "%d %d %d", &m.id, &m.j1_id, &m.j2_id) == 3) {
+                if (find_member_index(model, m.id) >= 0) {
+                    set_error(model, STRESS_ERR_DUPLICATE_ID,
+                              "Duplicate member ID %d on line %d", m.id, line_no);
+                    rc = -1; break;
+                }
                 if (ensure_capacity((void**)&model->members, &model->max_members,
                                     model->num_members, sizeof(Member)) != 0) {
+                    set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating members");
                     rc = -1; break;
                 }
                 model->members[model->num_members++] = m;
@@ -353,9 +453,17 @@ int stress_load_dat(StressModel* model, const char* filename) {
             while (next_token(&p, tok, sizeof(tok))) {
                 if (ci_eq(tok, "THRU")) {
                     char end_tok[64];
-                    if (!next_token(&p, end_tok, sizeof(end_tok))) { rc = -1; break; }
+                    if (!next_token(&p, end_tok, sizeof(end_tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing end ID after THRU on line %d", line_no);
+                        rc = -1; break;
+                    }
                     long e_id = strtol(end_tok, &ep, 10);
-                    if (ep == end_tok || *ep != '\0') { rc = -1; break; }
+                    if (ep == end_tok || *ep != '\0') {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Invalid THRU end ID on line %d", line_no);
+                        rc = -1; break;
+                    }
                     pr.end = (int)e_id;
                 } else if (ci_eq(tok, "AZ")) {
                     char v_tok[64];
@@ -380,6 +488,7 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (rc != 0) break;
             if (ensure_capacity((void**)&prop_rules, &max_prop_rules,
                                 num_prop_rules, sizeof(PropRule)) != 0) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating property rules");
                 rc = -1; break;
             }
             prop_rules[num_prop_rules++] = pr;
@@ -397,9 +506,17 @@ int stress_load_dat(StressModel* model, const char* filename) {
             while (next_token(&p, tok, sizeof(tok))) {
                 if (ci_eq(tok, "THRU")) {
                     char end_tok[64];
-                    if (!next_token(&p, end_tok, sizeof(end_tok))) { rc = -1; break; }
+                    if (!next_token(&p, end_tok, sizeof(end_tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing end ID after THRU on line %d", line_no);
+                        rc = -1; break;
+                    }
                     long e_id = strtol(end_tok, &ep, 10);
-                    if (ep == end_tok || *ep != '\0') { rc = -1; break; }
+                    if (ep == end_tok || *ep != '\0') {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Invalid THRU end ID on line %d", line_no);
+                        rc = -1; break;
+                    }
                     rr.end = (int)e_id;
                 } else if (ci_prefix4(tok, "FORC")) {
                     mode = 'F';
@@ -416,6 +533,7 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (rc != 0) break;
             if (ensure_capacity((void**)&rele_rules, &max_rele_rules,
                                 num_rele_rules, sizeof(ReleaseRule)) != 0) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating release rules");
                 rc = -1; break;
             }
             rele_rules[num_rele_rules++] = rr;
@@ -442,6 +560,7 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (ep == mag_tok || *ep != '\0') continue;
             if (ensure_capacity((void**)&model->joint_loads, &model->max_joint_loads,
                                 model->num_joint_loads, sizeof(JointLoad)) != 0) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joint loads");
                 rc = -1; break;
             }
             model->joint_loads[model->num_joint_loads++] = jl;
@@ -459,37 +578,65 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (!next_token(&p, tok, sizeof(tok))) continue;
             if (ci_eq(tok, "THRU")) {
                 mr.has_thru = 1;
-                if (!next_token(&p, tok, sizeof(tok))) { rc = -1; break; }
+                if (!next_token(&p, tok, sizeof(tok))) {
+                    set_error(model, STRESS_ERR_SYNTAX,
+                              "Missing end ID after THRU on line %d", line_no);
+                    rc = -1; break;
+                }
                 long e_id = strtol(tok, &ep, 10);
-                if (ep == tok || *ep != '\0') { rc = -1; break; }
+                if (ep == tok || *ep != '\0') {
+                    set_error(model, STRESS_ERR_SYNTAX,
+                              "Invalid THRU end ID on line %d", line_no);
+                    rc = -1; break;
+                }
                 mr.end = (int)e_id;
                 if (!next_token(&p, tok, sizeof(tok))) continue;
             }
-            if (mr.start > mr.end) { rc = -1; break; }
+            if (mr.start > mr.end) {
+                set_error(model, STRESS_ERR_SYNTAX,
+                          "Invalid THRU range %d..%d on line %d", mr.start, mr.end, line_no);
+                rc = -1; break;
+            }
 
             if (!ci_prefix4(tok, "FORC")) continue;
 
             char axis_str[16] = "", type_str[32] = "";
             if (!next_token(&p, axis_str, sizeof(axis_str)) ||
                 !next_token(&p, type_str, sizeof(type_str))) {
+                set_error(model, STRESS_ERR_SYNTAX,
+                          "Incomplete member load on line %d", line_no);
                 rc = -1; break;
             }
-            if (axis_str[1] != '\0') { rc = -1; break; }
+            if (axis_str[1] != '\0') {
+                set_error(model, STRESS_ERR_LOAD,
+                          "Invalid member load axis '%s' on line %d", axis_str, line_no);
+                rc = -1; break;
+            }
             mr.ml.axis = (char)toupper((unsigned char)axis_str[0]);
             if (mr.ml.axis != 'X' && mr.ml.axis != 'Y' && mr.ml.axis != 'Z') {
+                set_error(model, STRESS_ERR_LOAD,
+                          "Invalid member load axis '%c' on line %d", mr.ml.axis, line_no);
                 rc = -1; break;
             }
             if (parse_mload_type(type_str, &mr.ml.type) != 0) {
+                set_error(model, STRESS_ERR_LOAD,
+                          "Unsupported member load type '%s' on line %d", type_str, line_no);
                 rc = -1; break;
             }
 
             while (*p) {
                 while (*p && isspace((unsigned char)*p)) p++;
                 if (!*p) break;
-                if (mr.ml.num_vals >= 4) { rc = -1; break; }
+                if (mr.ml.num_vals >= 4) {
+                    set_error(model, STRESS_ERR_SYNTAX,
+                              "Too many member load values on line %d", line_no);
+                    rc = -1; break;
+                }
                 char* endptr = NULL;
                 double val = strtod(p, &endptr);
                 if (endptr == p || (*endptr != '\0' && !isspace((unsigned char)*endptr))) {
+                    set_error(model, STRESS_ERR_SYNTAX,
+                              "Invalid numeric value in member load on line %d", line_no);
                     rc = -1; break;
                 }
                 mr.ml.vals[mr.ml.num_vals++] = val;
@@ -501,23 +648,37 @@ int stress_load_dat(StressModel* model, const char* filename) {
             if (mr.ml.type == 'U') valid_count = (mr.ml.num_vals == 1 || mr.ml.num_vals == 3);
             else if (mr.ml.type == 'C') valid_count = (mr.ml.num_vals == 1 || mr.ml.num_vals == 2);
             else if (mr.ml.type == 'L') valid_count = (mr.ml.num_vals == 2 || mr.ml.num_vals == 4);
-            if (!valid_count) { rc = -1; break; }
+            if (!valid_count) {
+                set_error(model, STRESS_ERR_LOAD,
+                          "Wrong number of values (%d) for member load on line %d",
+                          mr.ml.num_vals, line_no);
+                rc = -1; break;
+            }
 
             if (ensure_capacity((void**)&mload_rules, &max_mload_rules,
                                 num_mload_rules, sizeof(MloadRule)) != 0) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member load rules");
                 rc = -1; break;
             }
             mload_rules[num_mload_rules++] = mr;
         }
     }
-    if (rstat < 0) rc = -1;
+    if (rstat < 0) {
+        set_error(model, STRESS_ERR_IO, "Failed reading input around line %d", line_no + 1);
+        rc = -1;
+    }
 
     if (rc == 0) {
         if (has_nu && (!isfinite(nu) || 1.0 + nu <= 1e-12)) {
+            set_error(model, STRESS_ERR_MATERIAL, "Invalid Poisson ratio %g", nu);
             rc = -1;
         } else if (!has_G && has_E) {
-            if (1.0 + nu <= 1e-12) rc = -1;
-            else model->G = model->E / (2.0 * (1.0 + nu));
+            if (1.0 + nu <= 1e-12) {
+                set_error(model, STRESS_ERR_MATERIAL, "Invalid Poisson ratio %g", nu);
+                rc = -1;
+            } else {
+                model->G = model->E / (2.0 * (1.0 + nu));
+            }
         }
     }
 
@@ -550,6 +711,7 @@ int stress_load_dat(StressModel* model, const char* filename) {
                 mr.ml.mid = mr.start;
                 if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
                                     model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                    set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member loads");
                     rc = -1; break;
                 }
                 model->member_loads[model->num_member_loads++] = mr.ml;
@@ -561,6 +723,8 @@ int stress_load_dat(StressModel* model, const char* filename) {
                         mr.ml.mid = m_id;
                         if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
                                             model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                            set_error(model, STRESS_ERR_NOMEM,
+                                      "Out of memory allocating member loads");
                             rc = -1; break;
                         }
                         model->member_loads[model->num_member_loads++] = mr.ml;
@@ -572,6 +736,7 @@ int stress_load_dat(StressModel* model, const char* filename) {
                     mr.ml.mid = mr.start;
                     if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
                                         model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member loads");
                         rc = -1; break;
                     }
                     model->member_loads[model->num_member_loads++] = mr.ml;
@@ -584,12 +749,45 @@ int stress_load_dat(StressModel* model, const char* filename) {
     free(rele_rules);
     free(mload_rules);
     free(line);
-    fclose(f);
     if (rc != 0) {
         reset_model(model);
         return -1;
     }
     return 0;
+}
+
+int stress_load_stream(StressModel* model, FILE* stream) {
+    if (!model || !stream) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Null model or stream");
+        return -1;
+    }
+    LineSource src = {.stream = stream};
+    return stress_load_internal(model, &src);
+}
+
+int stress_load_buffer(StressModel* model, const char* buffer, size_t length) {
+    if (!model || !buffer) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Null model or buffer");
+        return -1;
+    }
+    LineSource src = {.buffer = buffer, .length = length};
+    return stress_load_internal(model, &src);
+}
+
+int stress_load_dat(StressModel* model, const char* filename) {
+    if (!model || !filename) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Null model or filename");
+        return -1;
+    }
+    FILE* f = fopen(filename, "r");
+    if (!f) {
+        set_error(model, STRESS_ERR_IO, "Cannot open file '%s'", filename);
+        return -1;
+    }
+    LineSource src = {.stream = f};
+    int rc = stress_load_internal(model, &src);
+    fclose(f);
+    return rc;
 }
 
 static int solve_system(double* K, double* F, size_t n, double* U) {
@@ -812,24 +1010,47 @@ static int find_joint_index(const StressModel* model, int jid) {
     return -1;
 }
 
+static int find_member_index(const StressModel* model, int mid) {
+    for (int m = 0; m < model->num_members; m++) {
+        if (model->members[m].id == mid) return m;
+    }
+    return -1;
+}
+
 int stress_solve(StressModel* model) {
     if (!model) return -1;
     invalidate_results(model);
-    if (model->num_joints <= 0) return -1;
-    if (model->type[0] != '\0' && !ci_eq(model->type, "PLANE GRID")) return -1;
+    clear_error(model);
+    if (model->num_joints <= 0) {
+        set_error(model, STRESS_ERR_GEOMETRY, "Model has no joints");
+        return -1;
+    }
+    if (model->type[0] != '\0' && !ci_eq(model->type, "PLANE GRID")) {
+        set_error(model, STRESS_ERR_UNSUPPORTED_TYPE, "Unsupported model type '%s'", model->type);
+        return -1;
+    }
     if (!isfinite(model->E) || model->E <= 0.0 || !isfinite(model->G) || model->G < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid material constants E=%g, G=%g",
+                  model->E, model->G);
         return -1;
     }
 
     int n = model->num_joints;
-    if ((size_t)n > SIZE_MAX / 3) return -1;
+    if ((size_t)n > SIZE_MAX / 3) {
+        set_error(model, STRESS_ERR_NOMEM, "Model too large");
+        return -1;
+    }
     size_t dofs = (size_t)n * 3;
-    if (dofs > SIZE_MAX / dofs) return -1;
+    if (dofs > SIZE_MAX / dofs) {
+        set_error(model, STRESS_ERR_NOMEM, "Model too large");
+        return -1;
+    }
     double* K = calloc(dofs * dofs, sizeof(double));
     double* F = calloc(dofs, sizeof(double));
     if (!K || !F) {
         free(K);
         free(F);
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating global system");
         return -1;
     }
 
@@ -839,6 +1060,8 @@ int stress_solve(StressModel* model) {
         int idx1 = find_joint_index(model, m.j1_id);
         int idx2 = find_joint_index(model, m.j2_id);
         if (idx1 < 0 || idx2 < 0) {
+            set_error(model, STRESS_ERR_MISSING_REF,
+                      "Member %d references missing joint (%d or %d)", m.id, m.j1_id, m.j2_id);
             free(K); free(F);
             return -1;
         }
@@ -851,6 +1074,8 @@ int stress_solve(StressModel* model) {
             !isfinite(L) || L <= 1e-12 || !isfinite(m.az) || m.az < 0.0 ||
             (m.az > 0.0 && model->G <= 0.0) || !isfinite(m.iy) || m.iy < 0.0 ||
             !isfinite(m.ix) || m.ix < 0.0) {
+            set_error(model, STRESS_ERR_GEOMETRY,
+                      "Invalid geometry or properties for member %d", m.id);
             free(K); free(F);
             return -1;
         }
@@ -880,6 +1105,8 @@ int stress_solve(StressModel* model) {
     for (int i = 0; i < model->num_joint_loads; i++) {
         int idx = find_joint_index(model, model->joint_loads[i].jid);
         if (idx < 0) {
+            set_error(model, STRESS_ERR_MISSING_REF,
+                      "Joint load references missing joint %d", model->joint_loads[i].jid);
             free(K); free(F);
             return -1;
         }
@@ -889,26 +1116,33 @@ int stress_solve(StressModel* model) {
         else if (type == 'M' && axis == 'X') F[idx*3+1] += model->joint_loads[i].magnitude;
         else if (type == 'M' && axis == 'Y') F[idx*3+2] += model->joint_loads[i].magnitude;
         else {
+            set_error(model, STRESS_ERR_LOAD,
+                      "Unsupported plane-grid joint load (%c, %c)", type, axis);
             free(K); free(F);
             return -1;
         }
     }
     for (int i = 0; i < model->num_member_loads; i++) {
         MemberLoad ml = model->member_loads[i];
-        Member* m = NULL;
-        for (int j = 0; j < model->num_members; j++) {
-            if (model->members[j].id == ml.mid) {
-                m = &model->members[j];
-                break;
-            }
+        int midx = find_member_index(model, ml.mid);
+        if (midx < 0) {
+            set_error(model, STRESS_ERR_MISSING_REF,
+                      "Member load references missing member %d", ml.mid);
+            free(K); free(F);
+            return -1;
         }
-        if (!m || ml.axis != 'Z') {
+        Member* m = &model->members[midx];
+        if (ml.axis != 'Z') {
+            set_error(model, STRESS_ERR_LOAD,
+                      "Unsupported member load axis '%c' on member %d", ml.axis, ml.mid);
             free(K); free(F);
             return -1;
         }
         int idx1 = find_joint_index(model, m->j1_id);
         int idx2 = find_joint_index(model, m->j2_id);
         if (idx1 < 0 || idx2 < 0) {
+            set_error(model, STRESS_ERR_MISSING_REF,
+                      "Member %d references missing joint", m->id);
             free(K); free(F);
             return -1;
         }
@@ -918,6 +1152,7 @@ int stress_solve(StressModel* model) {
         double dy = j2->y - j1->y;
         double L = sqrt(dx*dx + dy*dy);
         if (!isfinite(L) || L <= 1e-12) {
+            set_error(model, STRESS_ERR_GEOMETRY, "Zero-length member %d", m->id);
             free(K); free(F);
             return -1;
         }
@@ -926,6 +1161,8 @@ int stress_solve(StressModel* model) {
         double phi = (m->az > 0.0) ? (12.0 * model->E * m->iy / (model->G * m->az * L * L)) : 0.0;
         double fef_l[6];
         if (compute_member_load_fef(&ml, L, phi, fef_l) != 0) {
+            set_error(model, STRESS_ERR_LOAD,
+                      "Invalid member load parameters on member %d", ml.mid);
             free(K); free(F);
             return -1;
         }
@@ -959,6 +1196,7 @@ int stress_solve(StressModel* model) {
     }
 
     if (num_free == 0 || num_free > SIZE_MAX / num_free) {
+        set_error(model, STRESS_ERR_SINGULAR, "No free degrees of freedom or system too large");
         free(K); free(F); free(free_dofs);
         return -1;
     }
@@ -967,6 +1205,7 @@ int stress_solve(StressModel* model) {
     double* F_sub = calloc(num_free, sizeof(double));
     double* U_sub = calloc(num_free, sizeof(double));
     if (!K_sub || !F_sub || !U_sub) {
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating reduced system");
         free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
         return -1;
     }
@@ -976,6 +1215,7 @@ int stress_solve(StressModel* model) {
     }
 
     if (solve_system(K_sub, F_sub, num_free, U_sub) != 0) {
+        set_error(model, STRESS_ERR_SINGULAR, "Stiffness matrix is singular or ill-conditioned");
         free(K); free(F); free(free_dofs); free(K_sub); free(F_sub); free(U_sub);
         return -1;
     }
@@ -1174,14 +1414,39 @@ static int delete_item(void* arr, int* count, int index, size_t elem_size) {
     return 0;
 }
 
-static Joint make_joint(int id, double x, double y, int is_support, const char* releases) {
+static int normalize_releases(const char* releases, char out[8]) {
+    out[0] = '\0';
+    if (!releases) return 0;
+    const char* p = releases;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (!*p) break;
+        char c0 = (char)toupper((unsigned char)p[0]);
+        char c1 = (char)toupper((unsigned char)p[1]);
+        if (c0 == 'F' && c1 == 'Z') {
+            append_release_tag(out, 8, "FZ");
+            p += 2;
+        } else if (c0 == 'M' && c1 == 'X') {
+            append_release_tag(out, 8, "MX");
+            p += 2;
+        } else if (c0 == 'M' && c1 == 'Y') {
+            append_release_tag(out, 8, "MY");
+            p += 2;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static Joint make_joint(int id, double x, double y, int is_support, const char* releases_norm) {
     Joint j = {0};
     j.id = id;
     j.x = x;
     j.y = y;
     j.is_support = is_support ? 1 : 0;
-    if (releases) {
-        snprintf(j.releases, sizeof(j.releases), "%s", releases);
+    if (releases_norm) {
+        snprintf(j.releases, sizeof(j.releases), "%s", releases_norm);
     }
     return j;
 }
@@ -1211,21 +1476,35 @@ static MemberLoad make_member_load(int mid, char axis, char type, const double v
 /* StressModel setters & item mutators */
 int stress_model_set_E(StressModel* model, double E) {
     if (!model) return -1;
+    if (!isfinite(E) || E <= 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid Young's modulus E=%g", E);
+        return -1;
+    }
     model->E = E;
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
 
 int stress_model_set_G(StressModel* model, double G) {
     if (!model) return -1;
+    if (!isfinite(G) || G < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid shear modulus G=%g", G);
+        return -1;
+    }
     model->G = G;
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
 
 int stress_model_set_type(StressModel* model, const char* type) {
-    if (!model || !type) return -1;
+    if (!model || !type) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Null model or type");
+        return -1;
+    }
     snprintf(model->type, sizeof(model->type), "%s", type);
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1239,19 +1518,52 @@ int stress_model_add_joint(StressModel* model, int id, double x, double y,
 int stress_model_insert_joint(StressModel* model, int index, int id, double x, double y,
                               int is_support, const char* releases) {
     if (!model) return -1;
-    Joint j = make_joint(id, x, y, is_support, releases);
-    if (insert_item((void**)&model->joints, &model->num_joints, &model->max_joints,
-                    index, &j, sizeof(Joint)) != 0) {
+    if (!isfinite(x) || !isfinite(y)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite joint coordinates");
         return -1;
     }
+    char rel_norm[8];
+    if (normalize_releases(releases, rel_norm) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint releases '%s'", releases);
+        return -1;
+    }
+    if (find_joint_index(model, id) >= 0) {
+        set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", id);
+        return -1;
+    }
+    Joint j = make_joint(id, x, y, is_support, rel_norm);
+    if (insert_item((void**)&model->joints, &model->num_joints, &model->max_joints,
+                    index, &j, sizeof(Joint)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint at index %d", index);
+        return -1;
+    }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
 
 int stress_model_update_joint(StressModel* model, int index, int id, double x, double y,
                               int is_support, const char* releases) {
-    if (!model || index < 0 || index >= model->num_joints) return -1;
-    model->joints[index] = make_joint(id, x, y, is_support, releases);
+    if (!model || index < 0 || index >= model->num_joints) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint index %d", index);
+        return -1;
+    }
+    if (!isfinite(x) || !isfinite(y)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite joint coordinates");
+        return -1;
+    }
+    char rel_norm[8];
+    if (normalize_releases(releases, rel_norm) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint releases '%s'", releases);
+        return -1;
+    }
+    int existing = find_joint_index(model, id);
+    if (existing >= 0 && existing != index) {
+        set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", id);
+        return -1;
+    }
+    model->joints[index] = make_joint(id, x, y, is_support, rel_norm);
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1259,8 +1571,10 @@ int stress_model_update_joint(StressModel* model, int index, int id, double x, d
 int stress_model_delete_joint(StressModel* model, int index) {
     if (!model) return -1;
     if (delete_item(model->joints, &model->num_joints, index, sizeof(Joint)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1274,19 +1588,42 @@ int stress_model_add_member(StressModel* model, int id, int j1_id, int j2_id,
 int stress_model_insert_member(StressModel* model, int index, int id, int j1_id, int j2_id,
                                double az, double iy, double ix) {
     if (!model) return -1;
+    if (!isfinite(az) || az < 0.0 || !isfinite(iy) || iy < 0.0 || !isfinite(ix) || ix < 0.0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member section properties");
+        return -1;
+    }
+    if (find_member_index(model, id) >= 0) {
+        set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate member ID %d", id);
+        return -1;
+    }
     Member m = make_member(id, j1_id, j2_id, az, iy, ix);
     if (insert_item((void**)&model->members, &model->num_members, &model->max_members,
                     index, &m, sizeof(Member)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting member at index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
 
 int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id,
                                double az, double iy, double ix) {
-    if (!model || index < 0 || index >= model->num_members) return -1;
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    if (!isfinite(az) || az < 0.0 || !isfinite(iy) || iy < 0.0 || !isfinite(ix) || ix < 0.0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member section properties");
+        return -1;
+    }
+    int existing = find_member_index(model, id);
+    if (existing >= 0 && existing != index) {
+        set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate member ID %d", id);
+        return -1;
+    }
     model->members[index] = make_member(id, j1_id, j2_id, az, iy, ix);
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1294,8 +1631,10 @@ int stress_model_update_member(StressModel* model, int index, int id, int j1_id,
 int stress_model_delete_member(StressModel* model, int index) {
     if (!model) return -1;
     if (delete_item(model->members, &model->num_members, index, sizeof(Member)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1309,22 +1648,34 @@ int stress_model_insert_joint_load(StressModel* model, int index, int jid, char 
                                    double magnitude) {
     if (!model) return -1;
     char upper_axis = (char)toupper((unsigned char)axis);
-    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
+    if ((upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') || !isfinite(magnitude)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load axis or magnitude");
+        return -1;
+    }
     JointLoad jl = make_joint_load(jid, upper_axis, magnitude);
     if (insert_item((void**)&model->joint_loads, &model->num_joint_loads,
                     &model->max_joint_loads, index, &jl, sizeof(JointLoad)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint load at index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
 
 int stress_model_update_joint_load(StressModel* model, int index, int jid, char axis,
                                    double magnitude) {
-    if (!model || index < 0 || index >= model->num_joint_loads) return -1;
+    if (!model || index < 0 || index >= model->num_joint_loads) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load index %d", index);
+        return -1;
+    }
     char upper_axis = (char)toupper((unsigned char)axis);
-    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
+    if ((upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') || !isfinite(magnitude)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load axis or magnitude");
+        return -1;
+    }
     model->joint_loads[index] = make_joint_load(jid, upper_axis, magnitude);
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1332,8 +1683,10 @@ int stress_model_update_joint_load(StressModel* model, int index, int jid, char 
 int stress_model_delete_joint_load(StressModel* model, int index) {
     if (!model) return -1;
     if (delete_item(model->joint_loads, &model->num_joint_loads, index, sizeof(JointLoad)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1349,25 +1702,59 @@ int stress_model_insert_member_load(StressModel* model, int index, int mid, char
     if (!model) return -1;
     char upper_axis = (char)toupper((unsigned char)axis);
     char upper_type = (char)toupper((unsigned char)type);
-    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
-    if (upper_type != 'U' && upper_type != 'C' && upper_type != 'L') return -1;
+    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member load axis");
+        return -1;
+    }
+    if (upper_type != 'U' && upper_type != 'C' && upper_type != 'L') {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member load type");
+        return -1;
+    }
+    if (vals) {
+        for (int k = 0; k < 4; k++) {
+            if (!isfinite(vals[k])) {
+                set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite member load value");
+                return -1;
+            }
+        }
+    }
     MemberLoad ml = make_member_load(mid, upper_axis, upper_type, vals);
     if (insert_item((void**)&model->member_loads, &model->num_member_loads,
                     &model->max_member_loads, index, &ml, sizeof(MemberLoad)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting member load at index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
 
 int stress_model_update_member_load(StressModel* model, int index, int mid, char axis,
                                     char type, const double vals[4]) {
-    if (!model || index < 0 || index >= model->num_member_loads) return -1;
+    if (!model || index < 0 || index >= model->num_member_loads) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member load index %d", index);
+        return -1;
+    }
     char upper_axis = (char)toupper((unsigned char)axis);
     char upper_type = (char)toupper((unsigned char)type);
-    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') return -1;
-    if (upper_type != 'U' && upper_type != 'C' && upper_type != 'L') return -1;
+    if (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member load axis");
+        return -1;
+    }
+    if (upper_type != 'U' && upper_type != 'C' && upper_type != 'L') {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member load type");
+        return -1;
+    }
+    if (vals) {
+        for (int k = 0; k < 4; k++) {
+            if (!isfinite(vals[k])) {
+                set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite member load value");
+                return -1;
+            }
+        }
+    }
     model->member_loads[index] = make_member_load(mid, upper_axis, upper_type, vals);
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }
@@ -1375,8 +1762,10 @@ int stress_model_update_member_load(StressModel* model, int index, int mid, char
 int stress_model_delete_member_load(StressModel* model, int index) {
     if (!model) return -1;
     if (delete_item(model->member_loads, &model->num_member_loads, index, sizeof(MemberLoad)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member load index %d", index);
         return -1;
     }
+    clear_error(model);
     invalidate_results(model);
     return 0;
 }

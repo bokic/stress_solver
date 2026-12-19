@@ -1,8 +1,26 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdio.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef enum StressError {
+    STRESS_OK = 0,
+    STRESS_ERR_INVALID_ARG,
+    STRESS_ERR_NOMEM,
+    STRESS_ERR_IO,
+    STRESS_ERR_SYNTAX,
+    STRESS_ERR_UNSUPPORTED_TYPE,
+    STRESS_ERR_DUPLICATE_ID,
+    STRESS_ERR_MISSING_REF,
+    STRESS_ERR_GEOMETRY,
+    STRESS_ERR_MATERIAL,
+    STRESS_ERR_LOAD,
+    STRESS_ERR_SINGULAR
+} StressError;
 
 typedef struct Joint Joint;
 typedef struct Member Member;
@@ -12,8 +30,15 @@ typedef struct StressModel StressModel;
 
 StressModel* stress_create(void);
 int stress_load_dat(StressModel* model, const char* filename);
+int stress_load_stream(StressModel* model, FILE* stream);
+int stress_load_buffer(StressModel* model, const char* buffer, size_t length);
 int stress_solve(StressModel* model);
 void stress_free(StressModel* model);
+
+/* Error diagnostics */
+StressError stress_model_get_last_error(const StressModel* model);
+const char* stress_model_get_last_error_msg(const StressModel* model);
+const char* stress_strerror(StressError err);
 
 /* Joint getters */
 int stress_joint_get_id(const Joint* joint);
@@ -42,7 +67,11 @@ char stress_member_load_get_axis(const MemberLoad* load);
 char stress_member_load_get_type(const MemberLoad* load);
 const double* stress_member_load_get_vals(const MemberLoad* load);
 
-/* StressModel getters */
+/* StressModel getters
+ * Note: Pointers returned by stress_model_get_joint/member/joint_load/member_load
+ * are invalidated by subsequent add/insert/delete/load calls or stress_free().
+ * Result pointers (displacements/reactions/member_forces) are invalidated by any
+ * model mutation, reload, re-solve, or stress_free(). */
 const Joint* stress_model_get_joint(const StressModel* model, int index);
 int stress_model_get_num_joints(const StressModel* model);
 int stress_model_get_max_joints(const StressModel* model);

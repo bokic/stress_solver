@@ -50,7 +50,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (stress_load_dat(model, argv[1]) != 0) {
-        fprintf(stderr, "Error loading file: %s\n", argv[1]);
+        fprintf(stderr, "Error loading file '%s': %s\n", argv[1],
+                stress_model_get_last_error_msg(model));
         stress_free(model);
         return 1;
     }
@@ -61,7 +62,8 @@ int main(int argc, char** argv) {
            stress_model_get_num_members(model));
 
     if (stress_solve(model) != 0) {
-        fprintf(stderr, "Error solving model.\n");
+        fprintf(stderr, "Error solving model: %s\n",
+                stress_model_get_last_error_msg(model));
         stress_free(model);
         return 1;
     }
