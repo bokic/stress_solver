@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 
-set -e
+set -euo pipefail
 
-rm -rf build
+if [ "${1:-}" = "--clean" ]; then
+    rm -rf build
+fi
 
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic"
-cmake --build build --config Release
+BUILD_TYPE="${BUILD_TYPE:-Release}"
+
+cmake -B build -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
+cmake --build build --config "${BUILD_TYPE}" --parallel
+ctest --test-dir build --output-on-failure
