@@ -49,11 +49,12 @@ static void test_cantilever_point_load(void) {
     CHECK(stress_solve(m) == 0);
 
     double E = stress_model_get_E(m);
+    double G = stress_model_get_G(m);
     const double* disp = stress_model_get_displacements(m);
     const double* react = stress_model_get_reactions(m);
 
-    // w = P*L^3 / (3*E*I), theta_y = -dw/dx = +P*L^2 / (2*E*I)
-    double expected_w = -10.0 * 64.0 / (3.0 * E * 1.0e-3);
+    // w = P*L^3 / (3*E*I) + P*L / (G*Az), theta_y = -dw/dx = +P*L^2 / (2*E*I)
+    double expected_w = -10.0 * 64.0 / (3.0 * E * 1.0e-3) - 10.0 * 4.0 / (G * 1.0);
     double expected_rot_y = 10.0 * 16.0 / (2.0 * E * 1.0e-3);
     CHECK(approx(disp[3], expected_w, 1e-9));
     CHECK(approx(disp[5], expected_rot_y, 1e-9));
@@ -100,9 +101,10 @@ static void test_simply_supported_uniform_load(void) {
     CHECK(approx(react[0], 6.0, 1e-5));
     CHECK(approx(react[6], 6.0, 1e-5));
 
-    // Midspan deflection: 5 * w * L^4 / (384 * E * I)
+    // Midspan deflection: 5 * w * L^4 / (384 * E * I) + w * L^2 / (8 * G * Az)
     double L = 6.0;
-    double expected_mid = 5.0 * (-2.0) * pow(L, 4) / (384.0 * stress_model_get_E(m) * 1.0e-3);
+    double expected_mid = 5.0 * (-2.0) * pow(L, 4) / (384.0 * stress_model_get_E(m) * 1.0e-3) +
+                          (-2.0) * L * L / (8.0 * stress_model_get_G(m) * 1.0);
     CHECK(approx(disp[3], expected_mid, 1e-8));
 
     stress_free(m);
@@ -279,7 +281,8 @@ static void test_mutators_from_scratch(void) {
     CHECK(stress_model_get_num_member_loads(m) == 0);
 
     CHECK(stress_solve(m) == 0);
-    double expected_w = -10.0 * 64.0 / (3.0 * stress_model_get_E(m) * 1.0e-3);
+    double expected_w = -10.0 * 64.0 / (3.0 * stress_model_get_E(m) * 1.0e-3) -
+                        10.0 * 4.0 / (stress_model_get_G(m) * 1.0);
     CHECK(approx(stress_model_get_displacements(m)[3], expected_w, 1e-9));
     CHECK(approx(stress_model_get_reactions(m)[0], 10.0, 1e-6));
 
@@ -337,7 +340,8 @@ static void test_l_grid_bending_torsion_and_moments(void) {
     const double* react = stress_model_get_reactions(m);
 
     double expected_w3 = -(2.0 * 10.0 * 27.0 / (3.0 * E * 1.0e-3) +
-                           10.0 * 27.0 / (G * 2.0e-3));
+                           10.0 * 27.0 / (G * 2.0e-3) +
+                           2.0 * 10.0 * 3.0 / (G * 1.0));
     CHECK(approx(disp[6], expected_w3, 1e-9));
     CHECK(approx(react[0], 10.0, 1e-6));
     CHECK(approx(react[1], 30.0, 1e-6));
@@ -367,6 +371,7 @@ static void test_l_grid_bending_torsion_and_moments(void) {
     react = stress_model_get_reactions(mc);
 
     double expected_wc = -10.0 * 64.0 / (3.0 * E * 1.0e-3) -
+                         10.0 * 4.0 / (stress_model_get_G(mc) * 1.0) -
                          20.0 * 16.0 / (2.0 * E * 1.0e-3);
     CHECK(approx(disp[3], expected_wc, 1e-9));
     CHECK(approx(react[2], -60.0, 1e-6));
@@ -567,7 +572,8 @@ static void test_member_loads_edge_cases(void) {
         "MEMBER LOADS\n1 FORCE Z LINEAR 0.0 -6.0\n"
         "SOLVE\n");
     CHECK(stress_solve(lin) == 0);
-    double expected_lin_w = 11.0 * (-6.0) * pow(3.0, 4) / (120.0 * 2.0e7 * 1.0e-3);
+    double expected_lin_w = 11.0 * (-6.0) * pow(3.0, 4) / (120.0 * 2.0e7 * 1.0e-3) +
+                            (-6.0) * 9.0 / (3.0 * stress_model_get_G(lin) * 1.0);
     CHECK(approx(stress_model_get_displacements(lin)[3], expected_lin_w, 1e-9));
     CHECK(approx(stress_model_get_reactions(lin)[0], 9.0, 1e-6));
     CHECK(approx(stress_model_get_reactions(lin)[2], -18.0, 1e-6));
@@ -668,12 +674,75 @@ static void test_dat_parser_robustness(void) {
     stress_free(bad_type);
 }
 
+static void test_timoshenko_shear_area_az(void) {
+    // 1. Compare AZ = 0 (Euler-Bernoulli) vs AZ = 0.05 (deep Timoshenko beam)
+    StressModel* eb = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 2.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 IY 1.0e-2 IX 1.0e-2\n"
+        "JOINT LOADS\n2 FORCE Z -100.0\nSOLVE\n");
+    CHECK(stress_solve(eb) == 0);
+    double E = stress_model_get_E(eb);
+    double G = stress_model_get_G(eb);
+    double w_eb = -100.0 * 8.0 / (3.0 * E * 1.0e-2);
+    CHECK(approx(stress_model_get_displacements(eb)[3], w_eb, 1e-10));
+    stress_free(eb);
+
+    StressModel* tim = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 2.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 0.05 IY 1.0e-2 IX 1.0e-2\n"
+        "JOINT LOADS\n2 FORCE Z -100.0\nSOLVE\n");
+    CHECK(stress_solve(tim) == 0);
+    double w_tim = w_eb - 100.0 * 2.0 / (G * 0.05);
+    CHECK(approx(stress_model_get_displacements(tim)[3], w_tim, 1e-10));
+    stress_free(tim);
+
+    // 2. Fixed-fixed Timoshenko beam with off-center concentrated load
+    StressModel* ff = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 0.05 IY 1.0e-2 IX 1.0e-2\n"
+        "JOINT RELEASES\n2 MOMENT X\n"
+        "MEMBER LOADS\n1 FORCE Z CONCENTRATED -100.0 1.0\nSOLVE\n");
+    CHECK(stress_solve(ff) == 0);
+    double L = 4.0, a = 1.0, xi = a / L;
+    double phi = 12.0 * E * 1.0e-2 / (G * 0.05 * L * L);
+    double denom = 1.0 + phi;
+    double expected_r1 = 100.0 * ((1.0 - 3.0 * xi * xi + 2.0 * xi * xi * xi) + phi * (1.0 - xi)) / denom;
+    double expected_m1 = 100.0 * (-L * ((xi - 2.0 * xi * xi + xi * xi * xi) + 0.5 * phi * (xi - xi * xi))) / denom;
+    CHECK(approx(stress_model_get_reactions(ff)[0], expected_r1, 1e-6));
+    CHECK(approx(stress_model_get_reactions(ff)[2], expected_m1, 1e-6));
+    stress_free(ff);
+
+    // 3. Negative AZ or AZ > 0 with G == 0 must fail
+    StressModel* neg_az = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ -1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n");
+    CHECK(stress_solve(neg_az) == -1);
+    stress_free(neg_az);
+
+    StressModel* zero_g = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 G 0.0\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n");
+    CHECK(stress_solve(zero_g) == -1);
+    stress_free(zero_g);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
     test_simply_supported_uniform_load();
     test_member_loads_thru_bounded();
     test_member_loads_edge_cases();
+    test_timoshenko_shear_area_az();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();
     test_error_cases();

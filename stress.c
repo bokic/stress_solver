@@ -693,7 +693,47 @@ static int solve_system(double* K, double* F, size_t n, double* U) {
     return 0;
 }
 
-static void compute_distributed_fef(double L, double wa, double wb,
+static void timoshenko_shape_funcs(double L, double phi, double xi, double n[4]) {
+    double xi2 = xi * xi;
+    double xi3 = xi2 * xi;
+    double denom = 1.0 + phi;
+    n[0] = ((1.0 - 3.0 * xi2 + 2.0 * xi3) + phi * (1.0 - xi)) / denom;
+    n[1] = -L * ((xi - 2.0 * xi2 + xi3) + 0.5 * phi * (xi - xi2)) / denom;
+    n[2] = ((3.0 * xi2 - 2.0 * xi3) + phi * xi) / denom;
+    n[3] = -L * ((-xi2 + xi3) - 0.5 * phi * (xi - xi2)) / denom;
+}
+
+static void build_member_local_stiffness(double E, double G, double az, double iy,
+                                         double ix, double L, double kl[6][6]) {
+    for (int r = 0; r < 6; r++) {
+        for (int col = 0; col < 6; col++) kl[r][col] = 0.0;
+    }
+    double phi = (az > 0.0) ? (12.0 * E * iy / (G * az * L * L)) : 0.0;
+    double denom = 1.0 + phi;
+    double L2 = L * L;
+    double L3 = L2 * L;
+    double c1 = 12.0 * E * iy / (L3 * denom);
+    double c2 = 6.0 * E * iy / (L2 * denom);
+    double c3 = (4.0 + phi) * E * iy / (L * denom);
+    double c4 = (2.0 - phi) * E * iy / (L * denom);
+    double k_bend[4][4] = {
+        {  c1, -c2, -c1, -c2 },
+        { -c2,  c3,  c2,  c4 },
+        { -c1,  c2,  c1,  c2 },
+        { -c2,  c4,  c2,  c3 }
+    };
+    int b_idx[4] = {0, 2, 3, 5};
+    for (int r = 0; r < 4; r++) {
+        for (int col = 0; col < 4; col++) {
+            kl[b_idx[r]][b_idx[col]] = k_bend[r][col];
+        }
+    }
+    double kt = G * ix / L;
+    kl[1][1] = kt; kl[1][4] = -kt;
+    kl[4][1] = -kt; kl[4][4] = kt;
+}
+
+static void compute_distributed_fef(double L, double phi, double wa, double wb,
                                     double a, double b, double fef_l[6]) {
     static const double gp[3] = {-0.77459666924148337704, 0.0, 0.77459666924148337704};
     static const double gw[3] = {5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0};
@@ -705,20 +745,15 @@ static void compute_distributed_fef(double L, double wa, double wb,
     for (int k = 0; k < 3; k++) {
         double x = mid + half * gp[k];
         double xi = x / L;
-        double xi2 = xi * xi;
-        double xi3 = xi2 * xi;
         double q = wa + (wb - wa) * ((x - a) / span);
         double w_int = half * gw[k] * q;
+        double n[4];
+        timoshenko_shape_funcs(L, phi, xi, n);
 
-        double n1 = 1.0 - 3.0 * xi2 + 2.0 * xi3;
-        double n2 = -L * (xi - 2.0 * xi2 + xi3);
-        double n3 = 3.0 * xi2 - 2.0 * xi3;
-        double n4 = -L * (-xi2 + xi3);
-
-        fef_l[0] += w_int * n1;
-        fef_l[2] += w_int * n2;
-        fef_l[3] += w_int * n3;
-        fef_l[5] += w_int * n4;
+        fef_l[0] += w_int * n[0];
+        fef_l[2] += w_int * n[1];
+        fef_l[3] += w_int * n[2];
+        fef_l[5] += w_int * n[3];
     }
 }
 
@@ -765,7 +800,8 @@ int stress_solve(StressModel* model) {
         double dy = j2->y - j1->y;
         double L = sqrt(dx*dx + dy*dy);
         if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
-            !isfinite(L) || L <= 1e-12 || !isfinite(m.iy) || m.iy < 0.0 ||
+            !isfinite(L) || L <= 1e-12 || !isfinite(m.az) || m.az < 0.0 ||
+            (m.az > 0.0 && model->G <= 0.0) || !isfinite(m.iy) || m.iy < 0.0 ||
             !isfinite(m.ix) || m.ix < 0.0) {
             free(K); free(F);
             return -1;
@@ -773,20 +809,8 @@ int stress_solve(StressModel* model) {
         double c = dx / L;
         double s = dy / L;
 
-        double E = model->E, G = model->G, Iy = m.iy, J = m.ix;
-        double L2 = L*L, L3 = L*L*L;
-        double k_bend[4][4] = {
-            { 12*E*Iy/L3, -6*E*Iy/L2, -12*E*Iy/L3, -6*E*Iy/L2},
-            { -6*E*Iy/L2,  4*E*Iy/L,    6*E*Iy/L2,  2*E*Iy/L},
-            {-12*E*Iy/L3,  6*E*Iy/L2,  12*E*Iy/L3,  6*E*Iy/L2},
-            { -6*E*Iy/L2,  2*E*Iy/L,    6*E*Iy/L2,  4*E*Iy/L}
-        };
-        double kt = G * J / L;
-
-        double kl[6][6] = {0};
-        int b_idx[] = {0, 2, 3, 5};
-        for(int r=0; r<4; r++) for(int col=0; col<4; col++) kl[b_idx[r]][b_idx[col]] = k_bend[r][col];
-        kl[1][1] = kt; kl[1][4] = -kt; kl[4][1] = -kt; kl[4][4] = kt;
+        double kl[6][6];
+        build_member_local_stiffness(model->E, model->G, m.az, m.iy, m.ix, L, kl);
 
         double T[6][6] = {0};
         double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
@@ -851,6 +875,7 @@ int stress_solve(StressModel* model) {
         }
         double c = dx / L;
         double s = dy / L;
+        double phi = (m->az > 0.0) ? (12.0 * model->E * m->iy / (model->G * m->az * L * L)) : 0.0;
         double fef_l[6] = {0};
         if (ml.type == 'U') {
             double w = ml.vals[0];
@@ -863,7 +888,7 @@ int stress_solve(StressModel* model) {
                 free(K); free(F);
                 return -1;
             }
-            compute_distributed_fef(L, w, w, a, b, fef_l);
+            compute_distributed_fef(L, phi, w, w, a, b, fef_l);
         } else if (ml.type == 'L') {
             double wa = ml.vals[0], wb = ml.vals[1];
             double a = 0.0, b = L;
@@ -876,7 +901,7 @@ int stress_solve(StressModel* model) {
                 free(K); free(F);
                 return -1;
             }
-            compute_distributed_fef(L, wa, wb, a, b, fef_l);
+            compute_distributed_fef(L, phi, wa, wb, a, b, fef_l);
         } else if (ml.type == 'C') {
             double p = ml.vals[0];
             double a = (ml.num_vals == 1) ? (L / 2.0) : ml.vals[1];
@@ -884,11 +909,12 @@ int stress_solve(StressModel* model) {
                 free(K); free(F);
                 return -1;
             }
-            double b = L - a;
-            fef_l[0] = p * b*b * (3*a + b) / (L*L*L);
-            fef_l[2] = -p * a * b*b / (L*L);
-            fef_l[3] = p * a*a * (a + 3*b) / (L*L*L);
-            fef_l[5] = p * a*a * b / (L*L);
+            double n_shape[4];
+            timoshenko_shape_funcs(L, phi, a / L, n_shape);
+            fef_l[0] = p * n_shape[0];
+            fef_l[2] = p * n_shape[1];
+            fef_l[3] = p * n_shape[2];
+            fef_l[5] = p * n_shape[3];
         } else {
             free(K); free(F);
             return -1;
