@@ -66,6 +66,12 @@ struct StressModel {
     char last_error_msg[160];
 };
 
+const char* stress_version(void) { return STRESS_VERSION; }
+int stress_version_major(void) { return STRESS_VERSION_MAJOR; }
+int stress_version_minor(void) { return STRESS_VERSION_MINOR; }
+int stress_version_patch(void) { return STRESS_VERSION_PATCH; }
+int stress_version_int(void) { return STRESS_VERSION_INT; }
+
 StressModel* stress_create(void) {
     StressModel* model = calloc(1, sizeof(StressModel));
     if (!model) return NULL;

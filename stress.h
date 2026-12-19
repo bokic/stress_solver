@@ -21,6 +21,12 @@ extern "C" {
   #define STRESS_API
 #endif
 
+#define STRESS_VERSION_MAJOR 1
+#define STRESS_VERSION_MINOR 1
+#define STRESS_VERSION_PATCH 0
+#define STRESS_VERSION_INT 10100
+#define STRESS_VERSION "1.1.0"
+
 typedef enum StressError {
     STRESS_OK = 0,
     STRESS_ERR_INVALID_ARG,
@@ -48,6 +54,13 @@ STRESS_API int stress_load_stream(StressModel* model, FILE* stream);
 STRESS_API int stress_load_buffer(StressModel* model, const char* buffer, size_t length);
 STRESS_API int stress_solve(StressModel* model);
 STRESS_API void stress_free(StressModel* model);
+
+/* Version information */
+STRESS_API const char* stress_version(void);
+STRESS_API int stress_version_major(void);
+STRESS_API int stress_version_minor(void);
+STRESS_API int stress_version_patch(void);
+STRESS_API int stress_version_int(void);
 
 /* Error diagnostics */
 STRESS_API StressError stress_model_get_last_error(const StressModel* model);

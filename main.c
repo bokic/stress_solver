@@ -1,5 +1,6 @@
 #include "stress.h"
 #include <stdio.h>
+#include <string.h>
 
 static void stress_print_results(const StressModel* model) {
     int num_joints = stress_model_get_num_joints(model);
@@ -39,6 +40,10 @@ static void stress_print_results(const StressModel* model) {
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
+        printf("stress version: " STRESS_VERSION "\n");
+        return 0;
+    }
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <filename.dat>\n", argv[0]);
         return 1;

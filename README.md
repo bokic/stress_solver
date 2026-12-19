@@ -62,11 +62,11 @@ Pass `-DBUILD_SHARED_LIBS=OFF` to build and install a static library (`libstress
 ### CMake (`find_package` or `add_subdirectory`)
 
 ```cmake
-find_package(StressSolver 1.0 REQUIRED CONFIG)
-target_link_libraries(my_app PRIVATE StressSolver::stress)
+find_package(stress 1.1 REQUIRED CONFIG)
+target_link_libraries(my_app PRIVATE stress::stress)
 ```
 
-Or embed the repository directly via `add_subdirectory(stress_solver)` and link `StressSolver::stress`.
+Or embed the repository directly via `add_subdirectory(stress_solver)` and link `stress::stress`.
 
 ### `pkg-config`
 

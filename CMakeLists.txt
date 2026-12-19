@@ -1,5 +1,78 @@
 cmake_minimum_required(VERSION 3.10)
-project(StressSolver VERSION 1.0.0 LANGUAGES C)
+
+find_package(Git QUIET)
+
+set(GIT_DIR_PATH "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+if(EXISTS "${GIT_DIR_PATH}")
+    if(Git_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --abbrev=0
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE STRESS_GIT_TAG
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE GIT_DESCRIBE_RESULT
+            ERROR_QUIET
+        )
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-list "${STRESS_GIT_TAG}..HEAD" --count
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE STRESS_GIT_REVISION
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE GIT_REV_LIST_RESULT
+            ERROR_QUIET
+        )
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --dirty
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE GIT_COMMIT_NAME
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE GIT_DESCRIBE_DIRTY_RESULT
+            ERROR_QUIET
+        )
+    endif()
+endif()
+
+if(DEFINED ENV{STRESS_VERSION} AND NOT "$ENV{STRESS_VERSION}" STREQUAL "")
+    set(STRESS_GIT_TAG "$ENV{STRESS_VERSION}")
+    set(STRESS_GIT_REVISION "0")
+    set(GIT_COMMIT_NAME "${STRESS_GIT_TAG}")
+endif()
+
+if(NOT STRESS_GIT_TAG STREQUAL "")
+    # valid git tag or env override
+else()
+    message(FATAL_ERROR "Git tag is not set!")
+endif()
+
+if(NOT STRESS_GIT_TAG MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "Git last tag '${STRESS_GIT_TAG}' is not in format X.Y.Z")
+endif()
+
+project(stress VERSION ${STRESS_GIT_TAG} DESCRIPTION "CIVILSOFT STRESS Plus Structural Analysis Library" LANGUAGES C)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/packed-refs")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/.git/packed-refs")
+endif()
+
+find_program(BASH_EXECUTABLE bash)
+if(BASH_EXECUTABLE)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _src_dir_fwd)
+    execute_process(
+        COMMAND "${BASH_EXECUTABLE}" "${_src_dir_fwd}/scripts/update_version.sh" "${STRESS_GIT_TAG}"
+        WORKING_DIRECTORY "${_src_dir_fwd}"
+        RESULT_VARIABLE UPDATE_VERSION_RESULT
+    )
+    if(NOT UPDATE_VERSION_RESULT EQUAL 0)
+        message(WARNING "Failed to update version in stress.h (exit code: ${UPDATE_VERSION_RESULT})")
+    endif()
+else()
+    message(STATUS "bash not found; skipping version update in stress.h")
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -28,13 +101,14 @@ elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     endif()
 endif()
 
+set(PROJECT_LIB_NAME stress)
 find_library(MATH_LIBRARY m)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 # Create library
 add_library(stress_lib stress.c)
-add_library(StressSolver::stress ALIAS stress_lib)
+add_library(stress::stress ALIAS stress_lib)
 target_include_directories(stress_lib PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -43,9 +117,9 @@ if(MATH_LIBRARY)
     target_link_libraries(stress_lib PRIVATE ${MATH_LIBRARY})
 endif()
 set_target_properties(stress_lib PROPERTIES
-    OUTPUT_NAME stress
+    OUTPUT_NAME "${PROJECT_LIB_NAME}"
     EXPORT_NAME stress
-    VERSION ${PROJECT_VERSION}
+    VERSION ${STRESS_GIT_TAG}
     SOVERSION ${PROJECT_VERSION_MAJOR}
     C_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
@@ -65,34 +139,34 @@ if(STRESS_BUILD_CLI)
 endif()
 
 # CMake package config & installation
-set(STRESS_CMAKE_CONFIG_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/StressSolver")
+set(STRESS_CMAKE_CONFIG_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/stress")
 
 install(TARGETS stress_lib
-        EXPORT StressSolverTargets
+        EXPORT stressTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES stress.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
-install(EXPORT StressSolverTargets
-        FILE StressSolverTargets.cmake
-        NAMESPACE StressSolver::
+install(EXPORT stressTargets
+        FILE stressTargets.cmake
+        NAMESPACE stress::
         DESTINATION ${STRESS_CMAKE_CONFIG_DIR})
 
 configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StressSolverConfig.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfig.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stressConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/stressConfig.cmake"
     INSTALL_DESTINATION "${STRESS_CMAKE_CONFIG_DIR}"
 )
 write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION}
+    "${CMAKE_CURRENT_BINARY_DIR}/stressConfigVersion.cmake"
+    VERSION ${STRESS_GIT_TAG}
     COMPATIBILITY SameMajorVersion
 )
 install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/StressSolverConfigVersion.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/stressConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/stressConfigVersion.cmake"
     DESTINATION "${STRESS_CMAKE_CONFIG_DIR}"
 )
 
@@ -119,7 +193,7 @@ else()
 endif()
 
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stress.pc.in"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pkgconfig/stress.pc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/stress.pc"
     @ONLY
 )

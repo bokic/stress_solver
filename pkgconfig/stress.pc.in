@@ -3,9 +3,9 @@ exec_prefix=${prefix}
 libdir=@STRESS_PC_LIBDIR@
 includedir=@STRESS_PC_INCLUDEDIR@
 
-Name: stress
-Description: Structural analysis solver library for CIVILSOFT STRESS Plus PLANE GRID models
+Name: @PROJECT_NAME@
+Description: @PROJECT_DESCRIPTION@
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lstress
+Libs: -L${libdir} -l@PROJECT_LIB_NAME@
 Libs.private: @STRESS_PC_LIBS_PRIVATE@
 Cflags: -I${includedir}@STRESS_PC_EXTRA_CFLAGS@

@@ -806,6 +806,13 @@ static void test_member_end_forces(void) {
 }
 
 static void test_api_diagnostics_and_buffer_loading(void) {
+    // 0. Version macros and runtime getters
+    CHECK(strcmp(stress_version(), STRESS_VERSION) == 0);
+    CHECK(stress_version_major() == STRESS_VERSION_MAJOR);
+    CHECK(stress_version_minor() == STRESS_VERSION_MINOR);
+    CHECK(stress_version_patch() == STRESS_VERSION_PATCH);
+    CHECK(stress_version_int() == STRESS_VERSION_INT);
+
     // 1. Stream loading via tmpfile()
     FILE* tf = tmpfile();
     CHECK(tf != NULL);
