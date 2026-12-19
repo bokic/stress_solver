@@ -254,14 +254,17 @@ int stress_load_dat(StressModel* model, const char* filename) {
                     token = strtok(NULL, " \t");
                 }
 
-                for (int m_id = start; m_id <= end; m_id++) {
-                    ml.mid = m_id;
-                    if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
-                                        model->num_member_loads, sizeof(MemberLoad)) != 0) {
-                        fclose(f);
-                        return -1;
+                for (int i = 0; i < model->num_members; i++) {
+                    int m_id = model->members[i].id;
+                    if (m_id >= start && m_id <= end) {
+                        ml.mid = m_id;
+                        if (ensure_capacity((void**)&model->member_loads, &model->max_member_loads,
+                                            model->num_member_loads, sizeof(MemberLoad)) != 0) {
+                            fclose(f);
+                            return -1;
+                        }
+                        model->member_loads[model->num_member_loads++] = ml;
                     }
-                    model->member_loads[model->num_member_loads++] = ml;
                 }
             }
         }

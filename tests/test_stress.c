@@ -344,10 +344,39 @@ static void test_l_grid_bending_torsion_and_moments(void) {
     stress_free(mc);
 }
 
+static void test_member_loads_thru_bounded(void) {
+    StressModel* m = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 1.0e7\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 3.0 0.0\n"
+        "3 6.0 0.0 SUPPORT\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "2 2 3\n"
+        "MEMBER PROPERTIES\n"
+        "1 THRU 2 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT RELEASES\n"
+        "1 MOMENT Y\n"
+        "3 MOMENT Y\n"
+        "MEMBER LOADS\n"
+        "1 THRU 2147483647 FORCE Z UNIFORM -2.0\n"
+        "SOLVE\n");
+
+    CHECK(stress_model_get_num_member_loads(m) == 2);
+    CHECK(stress_solve(m) == 0);
+    const double* react = stress_model_get_reactions(m);
+    CHECK(approx(react[0], 6.0, 1e-5));
+    CHECK(approx(react[6], 6.0, 1e-5));
+    stress_free(m);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
     test_simply_supported_uniform_load();
+    test_member_loads_thru_bounded();
     test_getters_and_dynamic_growth();
     test_error_cases();
     test_mutators_from_scratch();
