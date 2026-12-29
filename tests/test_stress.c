@@ -1664,6 +1664,218 @@ static void test_cuthill_mckee_bandwidth_and_packed_cholesky(void) {
     stress_free(scr);
 }
 
+static void test_multiple_load_cases_and_combine(void) {
+    const char* dat =
+        "TYPE PLANE FRAME XY\n"
+        "CONSTANTS E 2.0e7\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 4 0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AX 0.1 IZ 1.0e-3\n"
+        "LOADING DEAD\n"
+        "JOINT LOADS\n"
+        "2 FORCE Y -10.0\n"
+        "LOADING LIVE\n"
+        "JOINT LOADS\n"
+        "2 FORCE X 20.0 FORCE Y -5.0\n"
+        "LOADING COMBINATION 1.2D+1.6L\n"
+        "1 1.2 2 1.6\n"
+        "SOLVE\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m != NULL);
+    CHECK(stress_solve(m) == 0);
+    CHECK(stress_model_get_num_load_cases(m) == 3);
+    CHECK(strcmp(stress_model_get_load_case_title(m, 0), "DEAD") == 0);
+    CHECK(strcmp(stress_model_get_load_case_title(m, 1), "LIVE") == 0);
+    CHECK(strcmp(stress_model_get_load_case_title(m, 2), "1.2D+1.6L") == 0);
+    CHECK(stress_model_is_load_case_combination(m, 0) == 0);
+    CHECK(stress_model_is_load_case_combination(m, 2) == 1);
+
+    const double* d0 = stress_model_get_case_displacements_6(m, 0);
+    const double* d1 = stress_model_get_case_displacements_6(m, 1);
+    const double* d2 = stress_model_get_case_displacements_6(m, 2);
+    const double* r0 = stress_model_get_case_reactions_6(m, 0);
+    const double* r1 = stress_model_get_case_reactions_6(m, 1);
+    const double* r2 = stress_model_get_case_reactions_6(m, 2);
+    const double* mf2 = stress_model_get_case_member_forces_12(m, 2);
+    CHECK(d0 && d1 && d2 && r0 && r1 && r2 && mf2);
+
+    /* Cantilever L=4, E=2e7, IZ=1e-3: EI = 2e4 */
+    double uy0 = -10.0 * 64.0 / (3.0 * 2.0e4);
+    CHECK(approx(d0[6 + 1], uy0, 1e-10));
+    for (int k = 0; k < 12; k++) {
+        CHECK(approx(d2[k], 1.2 * d0[k] + 1.6 * d1[k], 1e-10));
+        CHECK(approx(r2[k], 1.2 * r0[k] + 1.6 * r1[k], 1e-10));
+    }
+    CHECK(approx(r2[0], -32.0, 1e-9));
+    CHECK(approx(r2[1], 20.0, 1e-9));
+    CHECK(approx(mf2[5], 80.0, 1e-9));
+
+    /* C API load case + combination check */
+    CHECK(stress_model_add_load_case(m, "WIND") == 0);
+    CHECK(stress_model_add_joint_load_ex(m, 2, 'F', 'Y', -2.0) == 0);
+    size_t idxs[2] = {0, 3};
+    double facs[2] = {1.0, 0.5};
+    CHECK(stress_model_add_load_combination(m, "D+0.5W", idxs, facs, 2) == 0);
+    CHECK(stress_solve(m) == 0);
+    const double* d4 = stress_model_get_case_displacements_6(m, 4);
+    CHECK(approx(d4[6 + 1], 1.1 * uy0, 1e-10));
+    stress_free(m);
+}
+
+static void test_prescribed_support_displacements(void) {
+    const char* dat =
+        "TYPE PLANE FRAME XY\n"
+        "CONSTANTS E 2.0e7\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 4 0 SUPPORT\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AX 0.1 IZ 1.0e-3\n"
+        "JOINT DISPLACEMENTS\n"
+        "2 FORCE Y -0.01\n"
+        "SOLVE\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m != NULL);
+    CHECK(stress_solve(m) == 0);
+
+    const double* d6 = stress_model_get_displacements_6(m);
+    const double* r6 = stress_model_get_reactions_6(m);
+    const double* mf = stress_model_get_member_forces_12(m);
+    CHECK(approx(d6[6 + 1], -0.01, 1e-12));
+
+    /* Fixed-fixed beam L=4, EI=2e4, delta=-0.01 at end 2:
+       V1 = 12*EI*(-delta)/L^3 = 12*2e4*0.01/64 = +37.5, V2 = -37.5
+       M1 = M2 = 6*EI*(-delta)/L^2 = 6*2e4*0.01/16 = +75.0 */
+    CHECK(approx(r6[1], 37.5, 1e-9));
+    CHECK(approx(r6[5], 75.0, 1e-9));
+    CHECK(approx(r6[6 + 1], -37.5, 1e-9));
+    CHECK(approx(r6[6 + 5], 75.0, 1e-9));
+    CHECK(approx(mf[1], 37.5, 1e-9));
+    CHECK(approx(mf[5], 75.0, 1e-9));
+    stress_free(m);
+}
+
+static void test_all_seven_member_load_types(void) {
+    /* 1. Thermal + Shrinkage on fixed-free axial bar (L=5, E=2e7, AX=0.01, CTE=1.2e-5) */
+    {
+        const char* dat =
+            "TYPE PLANE TRUSS XY\n"
+            "CONSTANTS E 2.0e7 CTE 1.2e-5\n"
+            "JOINT COOR\n"
+            "1 0 0 SUPPORT\n"
+            "2 5 0 SUPPORT\n"
+            "JOINT RELEASES\n"
+            "2 FORCE X\n"
+            "MEMB INCI\n"
+            "1 1 2\n"
+            "MEMBER PROPERTIES\n"
+            "1 AX 0.01\n"
+            "LOADING TEMP\n"
+            "MEMBER LOADS\n"
+            "1 TEMPERATURE 50.0\n"
+            "LOADING SHRINK\n"
+            "MEMBER LOADS\n"
+            "1 SHRINKAGE 0.001\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        const double* dt = stress_model_get_case_displacements_6(m, 0);
+        const double* ds = stress_model_get_case_displacements_6(m, 1);
+        CHECK(approx(dt[6 + 0], 1.2e-5 * 50.0 * 5.0, 1e-12));
+        CHECK(approx(ds[6 + 0], -0.001 * 5.0, 1e-12));
+        stress_free(m);
+    }
+
+    /* 2. Concentrated moment, inclined force, distortions, selfweight, global projected */
+    {
+        StressModel* m = stress_create();
+        CHECK(m != NULL);
+        CHECK(stress_model_set_type(m, "PLANE FRAME") == 0);
+        CHECK(stress_model_set_plane(m, "XY") == 0);
+        CHECK(stress_model_set_E(m, 2.0e7) == 0);
+        CHECK(stress_model_set_density(m, 25.0) == 0);
+        CHECK(stress_model_add_joint(m, 1, 0.0, 0.0, 1, NULL) == 0);
+        CHECK(stress_model_add_joint(m, 2, 4.0, 0.0, 1, NULL) == 0);
+        CHECK(stress_model_add_member_3d(m, 1, 1, 2, 0.1, 0.0, 0.0, 0.0, 0.0, 1.0e-3, 0.0) == 0);
+
+        /* Case 0: Concentrated moment Mz=12 at midspan */
+        CHECK(stress_model_add_member_moment_load(m, 1, 'Z', 12.0, 2.0) == 0);
+
+        /* Case 1: Inclined concentrated load P=10 at angle 30 deg at midspan */
+        CHECK(stress_model_add_load_case(m, "INCLINED") == 0);
+        double iv[4] = {10.0, 2.0, 0.0, 0.0};
+        CHECK(stress_model_add_member_load_inclined(m, 1, 'Y', 'C', iv, 30.0) == 0);
+
+        /* Case 2: Selfweight Y factor 1.0 -> q = -25 * 0.1 = -2.5/m -> R1y = R2y = +5.0 */
+        CHECK(stress_model_add_load_case(m, "SELFWT") == 0);
+        CHECK(stress_model_add_member_selfweight(m, 1, 'Y', 1.0) == 0);
+
+        /* Case 3: Member distortion (end 2 dy = -0.01) */
+        CHECK(stress_model_add_load_case(m, "DISTORT") == 0);
+        double dist[12] = {0};
+        dist[7] = -0.01;
+        CHECK(stress_model_add_member_distortion(m, 1, dist) == 0);
+
+        /* Case 4: Global Y uniform -10 on horizontal member -> total R1y+R2y = 40 */
+        CHECK(stress_model_add_load_case(m, "GLOBAL") == 0);
+        double gv[4] = {-10.0, 0.0, 0.0, 0.0};
+        CHECK(stress_model_add_member_global_load(m, 1, 'Y', 'U', gv) == 0);
+
+        CHECK(stress_solve(m) == 0);
+
+        const double* r0 = stress_model_get_case_reactions_6(m, 0);
+        CHECK(approx(r0[1], 4.5, 1e-9));
+        CHECK(approx(r0[5], 3.0, 1e-9));
+        CHECK(approx(r0[6 + 1], -4.5, 1e-9));
+        CHECK(approx(r0[6 + 5], 3.0, 1e-9));
+
+        const double* r1 = stress_model_get_case_reactions_6(m, 1);
+        CHECK(approx(r1[0], -10.0 * cos(acos(-1.0) / 6.0) * 0.5, 1e-9));
+        CHECK(approx(r1[1], -10.0 * sin(acos(-1.0) / 6.0) * 0.5, 1e-9));
+
+        const double* r2 = stress_model_get_case_reactions_6(m, 2);
+        CHECK(approx(r2[1], 5.0, 1e-9));
+        CHECK(approx(r2[6 + 1], 5.0, 1e-9));
+
+        const double* r3 = stress_model_get_case_reactions_6(m, 3);
+        CHECK(approx(r3[1], 37.5, 1e-9));
+        CHECK(approx(r3[5], 75.0, 1e-9));
+
+        const double* r4 = stress_model_get_case_reactions_6(m, 4);
+        CHECK(approx(r4[1] + r4[6 + 1], 40.0, 1e-9));
+
+        stress_free(m);
+    }
+
+    /* 3. Inclined member with GLOBAL Y UNIFORM -10.0 -> projected length L_x = 3.0 -> Ry_total = 30.0 */
+    {
+        const char* dat =
+            "TYPE PLANE FRAME XY\n"
+            "CONSTANTS E 2.0e7\n"
+            "JOINT COOR\n"
+            "1 0 0 SUPPORT\n"
+            "2 3 4 SUPPORT\n"
+            "MEMB INCI\n"
+            "1 1 2\n"
+            "MEMBER PROPERTIES\n"
+            "1 AX 0.1 IZ 1.0e-3\n"
+            "MEMBER LOADS\n"
+            "1 GLOBAL Y UNIFORM -10.0\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        const double* r = stress_model_get_reactions_6(m);
+        CHECK(approx(r[1] + r[6 + 1], 30.0, 1e-9));
+        stress_free(m);
+    }
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -1685,6 +1897,9 @@ int main(void) {
     test_symmetry_and_elastic_support_springs();
     test_member_end_releases_condensation();
     test_cuthill_mckee_bandwidth_and_packed_cholesky();
+    test_multiple_load_cases_and_combine();
+    test_prescribed_support_displacements();
+    test_all_seven_member_load_types();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();

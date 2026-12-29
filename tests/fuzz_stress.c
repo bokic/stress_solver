@@ -37,8 +37,8 @@ static void verify_solved_invariants(const StressModel* m) {
     size_t neq = stress_model_get_num_equations(m);
     size_t bw = stress_model_get_half_bandwidth(m);
     size_t bsz = stress_model_get_banded_size(m);
-    FUZZ_ASSERT(neq >= 1 && bw >= 1 && bw <= neq);
-    FUZZ_ASSERT(bsz == neq * bw - (bw * (bw - 1)) / 2);
+    FUZZ_ASSERT((neq == 0 && bw == 0 && bsz == 0) || (neq >= 1 && bw >= 1 && bw <= neq));
+    FUZZ_ASSERT(bsz == neq * bw - (bw > 0 ? (bw * (bw - 1)) / 2 : 0));
 
     for (int i = 0; i < nj * 3; i++) {
         FUZZ_ASSERT(isfinite(disp[i]));
@@ -72,8 +72,33 @@ static void verify_solved_invariants(const StressModel* m) {
         for (int c = 0; c < 6; c++) {
             if (!stress_joint_get_is_support(j) || strstr(rel, tags[c]) != NULL) {
                 if (sp[c] == 0.0) FUZZ_ASSERT(r6[i * 6 + c] == 0.0);
-            } else if (sp[c] == 0.0) {
-                FUZZ_ASSERT(d6[i * 6 + c] == 0.0);
+            }
+        }
+    }
+    size_t nc = stress_model_get_num_load_cases(m);
+    FUZZ_ASSERT(nc >= 1);
+    for (size_t lc_idx = 0; lc_idx < nc; lc_idx++) {
+        const double* d6_c = stress_model_get_case_displacements_6(m, lc_idx);
+        const double* r6_c = stress_model_get_case_reactions_6(m, lc_idx);
+        const double* mf12_c = stress_model_get_case_member_forces_12(m, lc_idx);
+        FUZZ_ASSERT(d6_c != NULL && r6_c != NULL);
+        if (nm > 0) FUZZ_ASSERT(mf12_c != NULL);
+        for (int i = 0; i < nj * 6; i++) {
+            FUZZ_ASSERT(isfinite(d6_c[i]));
+            FUZZ_ASSERT(isfinite(r6_c[i]));
+        }
+        for (int i = 0; i < nm * 12; i++) {
+            FUZZ_ASSERT(isfinite(mf12_c[i]));
+        }
+        for (int i = 0; i < nj; i++) {
+            const Joint* j = stress_model_get_joint(m, i);
+            const char* rel = stress_joint_get_releases(j);
+            const double* sp = stress_joint_get_springs(j);
+            static const char* const tags[6] = {"FX", "FY", "FZ", "MX", "MY", "MZ"};
+            for (int comp = 0; comp < 6; comp++) {
+                if (!stress_joint_get_is_support(j) || strstr(rel, tags[comp]) != NULL) {
+                    if (sp[comp] == 0.0) FUZZ_ASSERT(r6_c[i * 6 + comp] == 0.0);
+                }
             }
         }
     }
@@ -516,6 +541,13 @@ int main(int argc, char** argv) {
         "MEMBER PROPERTIES\n1 THRU 3 AX 0.1 IZ 1e-3\n"
         "MEMBER RELEASES\n2 END MOMENT Z\n"
         "JOINT LOADS\n2 FORCE X 10\nSOLVE\n",
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2e7 CTE 1.2e-5 DENSITY 25.0\nJOINT COOR\n"
+        "1 0 0 SUPPORT\n2 4 0 SUPPORT\nMEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 IZ 1e-3\n"
+        "LOADING DEAD\nMEMBER LOADS\n1 SELFWEIGHT Y 1.0\n"
+        "LOADING TEMP\nMEMBER LOADS\n1 TEMPERATURE 30.0\n"
+        "JOINT DISPLACEMENTS\n2 FORCE Y -0.01\n"
+        "LOADING COMBINATION COMB1\n1 1.2 2 1.0\nSOLVE\n",
         "TYPE PLANE GRID\nCONSTANTS\nE 2.0e7 1 THRU 1\nE 1.0e7 ALL BUT 1\n"
         "JOINT COOR\n1 4 0 SUPPORT\n2 0 0\n3 -4 0\nMEMB INCI\n1 1 2\n2 2 3\n"
         "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1e-3 IX 1e-3\n"
