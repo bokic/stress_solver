@@ -237,12 +237,9 @@ STRESS_API StressAngleUnit stress_model_get_input_angle_unit(const StressModel* 
 STRESS_API StressLengthUnit stress_model_get_output_length_unit(const StressModel* model);
 STRESS_API StressForceUnit stress_model_get_output_force_unit(const StressModel* model);
 STRESS_API StressAngleUnit stress_model_get_output_angle_unit(const StressModel* model);
-STRESS_API int stress_model_set_units(
-    StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
-STRESS_API int stress_model_set_input_units(
-    StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
-STRESS_API int stress_model_set_output_units(
-    StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
+STRESS_API int stress_model_set_units(StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
+STRESS_API int stress_model_set_input_units(StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
+STRESS_API int stress_model_set_output_units(StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
 
 STRESS_API int stress_model_get_segments(const StressModel* model);
 STRESS_API int stress_model_set_segments(StressModel* model, int num_segments);
@@ -255,130 +252,80 @@ STRESS_API int stress_model_set_segments(StressModel* model, int num_segments);
 STRESS_API const Joint* stress_model_get_joint(const StressModel* model, int index);
 STRESS_API int stress_model_get_num_joints(const StressModel* model);
 STRESS_API int stress_model_get_max_joints(const StressModel* model);
-STRESS_API int stress_model_add_joint(StressModel* model, int id, double x, double y,
-                                      int is_support, const char* releases);
-STRESS_API int stress_model_insert_joint(StressModel* model, int index, int id, double x, double y,
-                                         int is_support, const char* releases);
-STRESS_API int stress_model_update_joint(StressModel* model, int index, int id, double x, double y,
-                                         int is_support, const char* releases);
-STRESS_API int stress_model_add_joint_3d(StressModel* model, int id, double x, double y, double z,
-                                         int is_support, const char* releases);
-STRESS_API int stress_model_insert_joint_3d(StressModel* model, int index, int id, double x, double y,
-                                            double z, int is_support, const char* releases);
-STRESS_API int stress_model_update_joint_3d(StressModel* model, int index, int id, double x, double y,
-                                            double z, int is_support, const char* releases);
+STRESS_API int stress_model_add_joint(StressModel* model, int id, double x, double y, int is_support, const char* releases);
+STRESS_API int stress_model_insert_joint(StressModel* model, int index, int id, double x, double y, int is_support, const char* releases);
+STRESS_API int stress_model_update_joint(StressModel* model, int index, int id, double x, double y, int is_support, const char* releases);
+STRESS_API int stress_model_add_joint_3d(StressModel* model, int id, double x, double y, double z, int is_support, const char* releases);
+STRESS_API int stress_model_insert_joint_3d(StressModel* model, int index, int id, double x, double y, double z, int is_support, const char* releases);
+STRESS_API int stress_model_update_joint_3d(StressModel* model, int index, int id, double x, double y, double z, int is_support, const char* releases);
 STRESS_API int stress_model_set_joint_springs(StressModel* model, int index, const double springs[6]);
-STRESS_API int stress_model_mirror_joint(StressModel* model, int new_id, int src_id,
-                                         char axis, double plane_coord);
+STRESS_API int stress_model_mirror_joint(StressModel* model, int new_id, int src_id, char axis, double plane_coord);
 STRESS_API int stress_model_delete_joint(StressModel* model, int index);
 
 STRESS_API const Member* stress_model_get_member(const StressModel* model, int index);
 STRESS_API int stress_model_get_num_members(const StressModel* model);
 STRESS_API int stress_model_get_max_members(const StressModel* model);
-STRESS_API int stress_model_add_member(StressModel* model, int id, int j1_id, int j2_id,
-                                       double az, double iy, double ix);
-STRESS_API int stress_model_insert_member(StressModel* model, int index, int id, int j1_id, int j2_id,
-                                          double az, double iy, double ix);
-STRESS_API int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id,
-                                          double az, double iy, double ix);
-STRESS_API int stress_model_add_member_3d(StressModel* model, int id, int j1_id, int j2_id,
-                                          double ax, double ay, double az,
-                                          double ix, double iy, double iz, double beta_deg);
-STRESS_API int stress_model_insert_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id,
-                                             double ax, double ay, double az,
-                                             double ix, double iy, double iz, double beta_deg);
-STRESS_API int stress_model_update_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id,
-                                             double ax, double ay, double az,
-                                             double ix, double iy, double iz, double beta_deg);
+STRESS_API int stress_model_add_member(StressModel* model, int id, int j1_id, int j2_id, double az, double iy, double ix);
+STRESS_API int stress_model_insert_member(StressModel* model, int index, int id, int j1_id, int j2_id, double az, double iy, double ix);
+STRESS_API int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id, double az, double iy, double ix);
+STRESS_API int stress_model_add_member_3d(StressModel* model, int id, int j1_id, int j2_id, double ax, double ay, double az, double ix, double iy, double iz, double beta_deg);
+STRESS_API int stress_model_insert_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id, double ax, double ay, double az, double ix, double iy, double iz, double beta_deg);
+STRESS_API int stress_model_update_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id, double ax, double ay, double az, double ix, double iy, double iz, double beta_deg);
 STRESS_API int stress_model_delete_member(StressModel* model, int index);
 STRESS_API int stress_model_set_member_beta(StressModel* model, int index, double beta_deg);
 STRESS_API int stress_model_set_member_E(StressModel* model, int index, double E);
 STRESS_API int stress_model_set_member_G(StressModel* model, int index, double G);
 STRESS_API int stress_model_set_member_cte(StressModel* model, int index, double cte);
 STRESS_API int stress_model_set_member_density(StressModel* model, int index, double density);
-STRESS_API int stress_model_set_member_releases(StressModel* model, int index,
-                                                const char* start_releases,
-                                                const char* end_releases);
+STRESS_API int stress_model_set_member_releases(StressModel* model, int index, const char* start_releases, const char* end_releases);
 STRESS_API int stress_model_set_member_segments(StressModel* model, int index, int num_segments);
-STRESS_API int stress_model_set_member_section_girder(
-    StressModel* model, int index,
-    double bt, double tt, double hw, double tw, double bb, double tb);
-STRESS_API int stress_model_set_member_section_channel(
-    StressModel* model, int index,
-    double bt, double tt, double hw, double tw, double bb, double tb);
-STRESS_API int stress_model_set_member_section_angle(
-    StressModel* model, int index, double la, double lb, double t);
-STRESS_API int stress_model_set_member_section_aisc(
-    StressModel* model, int index, const char* designation,
-    double bt, double tt, double bb, double tb);
+STRESS_API int stress_model_set_member_section_girder(StressModel* model, int index, double bt, double tt, double hw, double tw, double bb, double tb);
+STRESS_API int stress_model_set_member_section_channel(StressModel* model, int index, double bt, double tt, double hw, double tw, double bb, double tb);
+STRESS_API int stress_model_set_member_section_angle(StressModel* model, int index, double la, double lb, double t);
+STRESS_API int stress_model_set_member_section_aisc(StressModel* model, int index, const char* designation, double bt, double tt, double bb, double tb);
 
 /* Load cases, combinations & loads */
 STRESS_API size_t stress_model_get_num_load_cases(const StressModel* model);
 STRESS_API size_t stress_model_get_active_load_case(const StressModel* model);
 STRESS_API int stress_model_set_active_load_case(StressModel* model, size_t case_idx);
 STRESS_API const char* stress_model_get_load_case_title(const StressModel* model, size_t case_idx);
-STRESS_API int stress_model_set_load_case_title(
-    StressModel* model, size_t case_idx, const char* title);
+STRESS_API int stress_model_set_load_case_title(StressModel* model, size_t case_idx, const char* title);
 STRESS_API int stress_model_add_load_case(StressModel* model, const char* title);
 STRESS_API int stress_model_delete_load_case(StressModel* model, size_t case_idx);
-STRESS_API int stress_model_add_load_combination(
-    StressModel* model, const char* title, const size_t* case_indices, const double* factors, size_t num_terms);
+STRESS_API int stress_model_add_load_combination(StressModel* model, const char* title, const size_t* case_indices, const double* factors, size_t num_terms);
 STRESS_API int stress_model_is_load_case_combination(const StressModel* model, size_t case_idx);
-STRESS_API int stress_model_get_case_num_combination_terms(
-    const StressModel* model, size_t case_idx);
-STRESS_API int stress_model_get_case_combination_term(
-    const StressModel* model, size_t case_idx, int index,
-    size_t* out_src_case_idx, double* out_factor);
+STRESS_API int stress_model_get_case_num_combination_terms(const StressModel* model, size_t case_idx);
+STRESS_API int stress_model_get_case_combination_term(const StressModel* model, size_t case_idx, int index, size_t* out_src_case_idx, double* out_factor);
 
 STRESS_API const JointLoad* stress_model_get_joint_load(const StressModel* model, int index);
 STRESS_API int stress_model_get_num_joint_loads(const StressModel* model);
 STRESS_API int stress_model_get_max_joint_loads(const StressModel* model);
-STRESS_API int stress_model_get_case_num_joint_loads(
-    const StressModel* model, size_t case_idx);
-STRESS_API const JointLoad* stress_model_get_case_joint_load(
-    const StressModel* model, size_t case_idx, int index);
-STRESS_API int stress_model_get_case_num_joint_displacements(
-    const StressModel* model, size_t case_idx);
-STRESS_API int stress_model_get_case_joint_displacement(
-    const StressModel* model, size_t case_idx, int index,
-    int* out_jid, char* out_type, char* out_axis, double* out_magnitude);
+STRESS_API int stress_model_get_case_num_joint_loads(const StressModel* model, size_t case_idx);
+STRESS_API const JointLoad* stress_model_get_case_joint_load(const StressModel* model, size_t case_idx, int index);
+STRESS_API int stress_model_get_case_num_joint_displacements(const StressModel* model, size_t case_idx);
+STRESS_API int stress_model_get_case_joint_displacement(const StressModel* model, size_t case_idx, int index, int* out_jid, char* out_type, char* out_axis, double* out_magnitude);
 STRESS_API int stress_model_add_joint_load(StressModel* model, int jid, char axis, double magnitude);
-STRESS_API int stress_model_add_joint_load_ex(StressModel* model, int jid, char type, char axis,
-                                              double magnitude);
-STRESS_API int stress_model_add_joint_displacement(StressModel* model, int jid, char type, char axis,
-                                                   double magnitude);
-STRESS_API int stress_model_insert_joint_load(StressModel* model, int index, int jid, char axis,
-                                              double magnitude);
-STRESS_API int stress_model_update_joint_load(StressModel* model, int index, int jid, char axis,
-                                              double magnitude);
+STRESS_API int stress_model_add_joint_load_ex(StressModel* model, int jid, char type, char axis, double magnitude);
+STRESS_API int stress_model_add_joint_displacement(StressModel* model, int jid, char type, char axis, double magnitude);
+STRESS_API int stress_model_insert_joint_load(StressModel* model, int index, int jid, char axis, double magnitude);
+STRESS_API int stress_model_update_joint_load(StressModel* model, int index, int jid, char axis, double magnitude);
 STRESS_API int stress_model_delete_joint_load(StressModel* model, int index);
 
 STRESS_API const MemberLoad* stress_model_get_member_load(const StressModel* model, int index);
 STRESS_API int stress_model_get_num_member_loads(const StressModel* model);
 STRESS_API int stress_model_get_max_member_loads(const StressModel* model);
-STRESS_API int stress_model_get_case_num_member_loads(
-    const StressModel* model, size_t case_idx);
-STRESS_API const MemberLoad* stress_model_get_case_member_load(
-    const StressModel* model, size_t case_idx, int index);
-STRESS_API int stress_model_add_member_load(StressModel* model, int mid, char axis, char type,
-                                            const double vals[4]);
-STRESS_API int stress_model_add_member_load_inclined(StressModel* model, int mid, char axis,
-                                                     char type, const double vals[4],
-                                                     double angle_deg);
-STRESS_API int stress_model_add_member_moment_load(StressModel* model, int mid, char axis,
-                                                   double magnitude, double x1);
-STRESS_API int stress_model_add_member_distortion(StressModel* model, int mid,
-                                                  const double distortions[12]);
+STRESS_API int stress_model_get_case_num_member_loads(const StressModel* model, size_t case_idx);
+STRESS_API const MemberLoad* stress_model_get_case_member_load(const StressModel* model, size_t case_idx, int index);
+STRESS_API int stress_model_add_member_load(StressModel* model, int mid, char axis, char type, const double vals[4]);
+STRESS_API int stress_model_add_member_load_inclined(StressModel* model, int mid, char axis, char type, const double vals[4], double angle_deg);
+STRESS_API int stress_model_add_member_moment_load(StressModel* model, int mid, char axis, double magnitude, double x1);
+STRESS_API int stress_model_add_member_distortion(StressModel* model, int mid, const double distortions[12]);
 STRESS_API int stress_model_add_member_temp_load(StressModel* model, int mid, double delta_t);
 STRESS_API int stress_model_add_member_shrinkage_load(StressModel* model, int mid, double strain);
-STRESS_API int stress_model_add_member_selfweight(StressModel* model, int mid, char axis,
-                                                  double factor);
-STRESS_API int stress_model_add_member_global_load(StressModel* model, int mid, char axis,
-                                                   char type, const double vals[4]);
-STRESS_API int stress_model_insert_member_load(StressModel* model, int index, int mid, char axis,
-                                               char type, const double vals[4]);
-STRESS_API int stress_model_update_member_load(StressModel* model, int index, int mid, char axis,
-                                               char type, const double vals[4]);
+STRESS_API int stress_model_add_member_selfweight(StressModel* model, int mid, char axis, double factor);
+STRESS_API int stress_model_add_member_global_load(StressModel* model, int mid, char axis, char type, const double vals[4]);
+STRESS_API int stress_model_insert_member_load(StressModel* model, int index, int mid, char axis, char type, const double vals[4]);
+STRESS_API int stress_model_update_member_load(StressModel* model, int index, int mid, char axis, char type, const double vals[4]);
 STRESS_API int stress_model_delete_member_load(StressModel* model, int index);
 
 /* Analysis results & segment forces */
@@ -397,46 +344,25 @@ STRESS_API const double* stress_model_get_case_displacements_6(const StressModel
 STRESS_API const double* stress_model_get_case_reactions_6(const StressModel* model, size_t case_idx);
 STRESS_API const double* stress_model_get_case_member_forces_12(const StressModel* model, size_t case_idx);
 
-STRESS_API size_t stress_model_get_num_member_segment_stations(
-    const StressModel* model, size_t case_idx, int member_index);
-STRESS_API const StressSegmentForce* stress_model_get_member_segment_forces(
-    const StressModel* model, size_t case_idx, int member_index);
-STRESS_API size_t stress_model_eval_member_segments(
-    const StressModel* model, size_t case_idx, int member_index, int num_segments,
-    StressSegmentForce* out_stations, size_t max_stations);
+STRESS_API size_t stress_model_get_num_member_segment_stations(const StressModel* model, size_t case_idx, int member_index);
+STRESS_API const StressSegmentForce* stress_model_get_member_segment_forces(const StressModel* model, size_t case_idx, int member_index);
+STRESS_API size_t stress_model_eval_member_segments(const StressModel* model, size_t case_idx, int member_index, int num_segments, StressSegmentForce* out_stations, size_t max_stations);
 
 /* Standalone utilities: formatting, unit conversion, section calculators & plotting */
 STRESS_API double stress_snap_zero(double value, int n_dec);
-STRESS_API double stress_convert_value(
-    double val, int len_exp, int force_exp, StressDimMode mode,
-    StressLengthUnit from_len, StressForceUnit from_force, StressAngleUnit from_ang,
-    StressLengthUnit to_len, StressForceUnit to_force, StressAngleUnit to_ang);
+STRESS_API double stress_convert_value(double val, int len_exp, int force_exp, StressDimMode mode, StressLengthUnit from_len, StressForceUnit from_force, StressAngleUnit from_ang, StressLengthUnit to_len, StressForceUnit to_force, StressAngleUnit to_ang);
 
-STRESS_API int stress_section_girder(
-    double bt, double tt, double hw, double tw, double bb, double tb,
-    StressSectionProps* out);
-STRESS_API int stress_section_channel(
-    double bt, double tt, double hw, double tw, double bb, double tb,
-    StressSectionProps* out);
-STRESS_API int stress_section_angle(
-    double la, double lb, double t, StressSectionProps* out);
-STRESS_API int stress_section_aisc(
-    const char* designation, double bt, double tt, double bb, double tb,
-    StressLengthUnit len_unit, StressSectionProps* out);
+STRESS_API int stress_section_girder(double bt, double tt, double hw, double tw, double bb, double tb, StressSectionProps* out);
+STRESS_API int stress_section_channel(double bt, double tt, double hw, double tw, double bb, double tb, StressSectionProps* out);
+STRESS_API int stress_section_angle(double la, double lb, double t, StressSectionProps* out);
+STRESS_API int stress_section_aisc(const char* designation, double bt, double tt, double bb, double tb, StressLengthUnit len_unit, StressSectionProps* out);
 
-STRESS_API double stress_model_auto_disp_scale(
-    const StressModel* model, size_t case_idx, double target_fraction);
-STRESS_API int stress_model_compute_deformed_coords(
-    const StressModel* model, size_t case_idx, double disp_scale, double* out_xyz);
-STRESS_API int stress_project_point(
-    StressPlotView view, double x, double y, double z, double* out_u, double* out_v);
-STRESS_API int stress_model_project_joints(
-    const StressModel* model, size_t case_idx, double disp_scale,
-    StressPlotView view, double* out_uv);
-STRESS_API int stress_compute_member_label(
-    double u1, double v1, double u2, double v2, StressMemberLabelPlacement* out);
-STRESS_API int stress_nice_axis_scale(
-    double v_min, double v_max, int num_ticks, StressAxisScale* out);
+STRESS_API double stress_model_auto_disp_scale(const StressModel* model, size_t case_idx, double target_fraction);
+STRESS_API int stress_model_compute_deformed_coords(const StressModel* model, size_t case_idx, double disp_scale, double* out_xyz);
+STRESS_API int stress_project_point(StressPlotView view, double x, double y, double z, double* out_u, double* out_v);
+STRESS_API int stress_model_project_joints(const StressModel* model, size_t case_idx, double disp_scale, StressPlotView view, double* out_uv);
+STRESS_API int stress_compute_member_label(double u1, double v1, double u2, double v2, StressMemberLabelPlacement* out);
+STRESS_API int stress_nice_axis_scale(double v_min, double v_max, int num_ticks, StressAxisScale* out);
 
 #ifdef __cplusplus
 }
