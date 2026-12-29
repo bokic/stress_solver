@@ -33,6 +33,7 @@ jobs:
       - name: Generate Doxygen HTML documentation
         run: |
           ./scripts/update_version.sh
+          mkdir -p build/docs
           doxygen Doxyfile
           touch build/docs/html/.nojekyll
 

@@ -95,7 +95,7 @@ To build and preview the HTML documentation locally:
 cmake --build build --target docs
 
 # Or directly with Doxygen
-doxygen Doxyfile
+mkdir -p build && doxygen Doxyfile
 ```
 
 ## Input File Format

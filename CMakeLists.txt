@@ -242,6 +242,7 @@ if(DOXYGEN_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile")
     file(WRITE "${_stress_doxyfile_out}"
          "${_stress_doxyfile_in}\nOUTPUT_DIRECTORY = \"${CMAKE_CURRENT_BINARY_DIR}/docs\"\nPROJECT_NUMBER = \"${PROJECT_VERSION}\"\n")
     add_custom_target(docs
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/docs"
         COMMAND "${DOXYGEN_EXECUTABLE}" "${_stress_doxyfile_out}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Generating API documentation with Doxygen"
