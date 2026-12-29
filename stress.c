@@ -31,6 +31,8 @@ struct Member {
     char start_releases[16];   // subset of "FXFYFZMXMYMZ"
     char end_releases[16];     // subset of "FXFYFZMXMYMZ"
     unsigned int release_mask; // bits 0..5 start FX..MZ, bits 6..11 end FX..MZ
+    int has_segments;
+    int segments;
 };
 
 struct JointLoad {
@@ -90,6 +92,12 @@ typedef struct {
     double* displacements_6;  // 6*num_joints: [uX, uY, uZ, rX, rY, rZ]
     double* reactions_6;      // 6*num_joints: [FX, FY, FZ, MX, MY, MZ]
     double* member_forces_12; // 12*num_members: [Fx1,Fy1,Fz1,Mx1,My1,Mz1, Fx2,Fy2,Fz2,Mx2,My2,Mz2]
+
+    struct {
+        size_t count;
+        StressSegmentForce* stations;
+    } *member_segments;
+    size_t num_member_segments;
 } LoadCase;
 
 struct StressModel {
@@ -116,6 +124,7 @@ struct StressModel {
     StressAngleUnit base_ang, in_ang, out_ang;
     int base_units_locked;
     int out_units_explicit;
+    int segments;
 
     size_t num_equations;
     size_t half_bandwidth;
@@ -155,6 +164,14 @@ static void free_load_case_results(LoadCase* lc) {
     free(lc->displacements_6); lc->displacements_6 = NULL;
     free(lc->reactions_6); lc->reactions_6 = NULL;
     free(lc->member_forces_12); lc->member_forces_12 = NULL;
+    if (lc->member_segments) {
+        for (size_t i = 0; i < lc->num_member_segments; i++) {
+            free(lc->member_segments[i].stations);
+        }
+        free(lc->member_segments);
+        lc->member_segments = NULL;
+    }
+    lc->num_member_segments = 0;
 }
 
 static void free_load_case(LoadCase* lc) {
@@ -461,6 +478,7 @@ static void reset_model(StressModel* model) {
     model->base_ang = model->in_ang = model->out_ang = STRESS_ANGLE_DEGREES;
     model->base_units_locked = 0;
     model->out_units_explicit = 0;
+    model->segments = 0;
 }
 
 typedef struct {
@@ -522,9 +540,11 @@ typedef struct {
     int has_ax, has_ay, has_az;
     int has_ix, has_iy, has_iz;
     int has_beta;
+    int has_segments;
     double ax, ay, az;
     double ix, iy, iz;
     double beta;
+    int segments;
 } PropRule;
 
 typedef struct {
@@ -1611,6 +1631,54 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "COOR")) { snprintf(section, sizeof(section), "COOR"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "INCI")) { snprintf(section, sizeof(section), "INCI"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "PROP")) { snprintf(section, sizeof(section), "PROP"); continue; }
+        if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "SEGM")) { snprintf(section, sizeof(section), "MSEG"); continue; }
+        if (ci_prefix4(t1, "SEGM") || (ci_prefix4(t1, "NUMB") && ci_prefix4(t2, "OF"))) {
+            const char* sp = ci_prefix4(t1, "SEGM") ? after_t1 : scan;
+            if (ci_prefix4(t1, "NUMB")) {
+                char nxt[64];
+                if (peek_const_token(sp, nxt, sizeof(nxt)) && ci_prefix4(nxt, "SEGM")) {
+                    next_token(&sp, nxt, sizeof(nxt));
+                }
+            }
+            char ntok[64];
+            if (!next_token(&sp, ntok, sizeof(ntok))) {
+                snprintf(section, sizeof(section), "MSEG");
+                continue;
+            }
+            char* ep = NULL;
+            long nval = strtol(ntok, &ep, 10);
+            if (ep == ntok || *ep != '\0' || nval < 0 || nval > INT_MAX) {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count '%s' on line %d", ntok, line_no);
+                rc = -1; break;
+            }
+            char mtok[64];
+            if (!next_token(&sp, mtok, sizeof(mtok)) || ci_eq(mtok, "ALL")) {
+                model->segments = (int)nval;
+            } else {
+                long s_id = strtol(mtok, &ep, 10);
+                if (ep == mtok || *ep != '\0' || s_id < 0 || s_id > INT_MAX) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid member ID '%s' in SEGMENTS on line %d", mtok, line_no);
+                    rc = -1; break;
+                }
+                long e_id = s_id;
+                if (next_token(&sp, mtok, sizeof(mtok)) && ci_eq(mtok, "THRU")) {
+                    if (!next_token(&sp, mtok, sizeof(mtok)) ||
+                        (e_id = strtol(mtok, &ep, 10), ep == mtok || *ep != '\0' || s_id > e_id)) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in SEGMENTS on line %d", line_no);
+                        rc = -1; break;
+                    }
+                }
+                PropRule pr = {0};
+                pr.start = (int)s_id; pr.end = (int)e_id;
+                pr.has_segments = 1; pr.segments = (int)nval;
+                if (ensure_capacity((void**)&prop_rules, &max_prop_rules, num_prop_rules, sizeof(PropRule)) != 0) {
+                    set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating segment rules");
+                    rc = -1; break;
+                }
+                prop_rules[num_prop_rules++] = pr;
+            }
+            continue;
+        }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "RELE")) { snprintf(section, sizeof(section), "MRELE"); continue; }
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "RELE")) { snprintf(section, sizeof(section), "RELE"); continue; }
         if ((ci_prefix4(t1, "JOIN") || ci_prefix4(t1, "SUPP")) && ci_prefix4(t2, "SPRI")) {
@@ -2321,12 +2389,67 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                             pr.has_beta = 1;
                         }
                     }
+                } else if (ci_prefix4(tok, "SEGM")) {
+                    char v_tok[64];
+                    if (!next_token(&p, v_tok, sizeof(v_tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Missing SEGMENTS count on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    long nval = strtol(v_tok, &ep, 10);
+                    if (ep == v_tok || *ep != '\0' || nval < 0 || nval > INT_MAX) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count '%s' on line %d", v_tok, line_no);
+                        rc = -1; break;
+                    }
+                    pr.has_segments = 1;
+                    pr.segments = (int)nval;
                 }
             }
             if (rc != 0) break;
             if (ensure_capacity((void**)&prop_rules, &max_prop_rules,
                                 num_prop_rules, sizeof(PropRule)) != 0) {
                 set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating property rules");
+                rc = -1; break;
+            }
+            prop_rules[num_prop_rules++] = pr;
+        } else if (strcmp(section, "MSEG") == 0) {
+            const char* p = line;
+            char tok[64];
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            char* ep = NULL;
+            long v0 = strtol(tok, &ep, 10);
+            if (ep == tok || *ep != '\0') continue;
+            char tok2[64];
+            if (!next_token(&p, tok2, sizeof(tok2))) {
+                if (v0 < 0 || v0 > INT_MAX) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count on line %d", line_no);
+                    rc = -1; break;
+                }
+                model->segments = (int)v0;
+                continue;
+            }
+            long s_id = v0, e_id = v0, nval = -1;
+            if (ci_eq(tok2, "THRU")) {
+                if (!next_token(&p, tok2, sizeof(tok2)) ||
+                    (e_id = strtol(tok2, &ep, 10), ep == tok2 || *ep != '\0' || s_id > e_id)) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in MEMBER SEGMENTS on line %d", line_no);
+                    rc = -1; break;
+                }
+                if (!next_token(&p, tok2, sizeof(tok2))) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Missing SEGMENTS count on line %d", line_no);
+                    rc = -1; break;
+                }
+            }
+            nval = strtol(tok2, &ep, 10);
+            if (ep == tok2 || *ep != '\0' || nval < 0 || nval > INT_MAX) {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count '%s' on line %d", tok2, line_no);
+                rc = -1; break;
+            }
+            PropRule pr = {0};
+            pr.start = (int)s_id; pr.end = (int)e_id;
+            pr.has_segments = 1; pr.segments = (int)nval;
+            if (ensure_capacity((void**)&prop_rules, &max_prop_rules,
+                                num_prop_rules, sizeof(PropRule)) != 0) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating segment rules");
                 rc = -1; break;
             }
             prop_rules[num_prop_rules++] = pr;
@@ -3186,6 +3309,10 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     if (pr.has_iy) model->members[i].iy = pr.iy;
                     if (pr.has_iz) model->members[i].iz = pr.iz;
                     if (pr.has_beta) model->members[i].beta = pr.beta;
+                    if (pr.has_segments) {
+                        model->members[i].segments = pr.segments;
+                        model->members[i].has_segments = 1;
+                    }
                 }
             }
         }
@@ -4360,7 +4487,7 @@ int stress_solve(StressModel* model) {
                 set_error(model, STRESS_ERR_MISSING_REF,
                           "Joint displacement references missing joint %d", lc->joint_disps[i].jid);
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4368,7 +4495,7 @@ int stress_solve(StressModel* model) {
             if (comp < 0 || !active_dof[comp]) {
                 set_error(model, STRESS_ERR_LOAD, "Unsupported joint displacement component");
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4381,7 +4508,7 @@ int stress_solve(StressModel* model) {
                 set_error(model, STRESS_ERR_MISSING_REF,
                           "Joint load references missing joint %d", lc->joint_loads[i].jid);
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4391,7 +4518,7 @@ int stress_solve(StressModel* model) {
                           "Unsupported joint load (%c, %c) for structure type",
                           lc->joint_loads[i].type, lc->joint_loads[i].axis);
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4405,7 +4532,7 @@ int stress_solve(StressModel* model) {
                 set_error(model, STRESS_ERR_MISSING_REF,
                           "Member load references missing member %d", ml.mid);
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4414,7 +4541,7 @@ int stress_solve(StressModel* model) {
                 set_error(model, STRESS_ERR_LOAD,
                           "Unsupported member load axis '%c' on member %d", ml.axis, ml.mid);
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4437,7 +4564,7 @@ int stress_solve(StressModel* model) {
                 set_error(model, STRESS_ERR_LOAD,
                           "Invalid member load parameters on member %d", ml.mid);
                 invalidate_results(model);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4446,7 +4573,7 @@ int stress_solve(StressModel* model) {
                     set_error(model, STRESS_ERR_SINGULAR,
                               "Unstable member release on member %d", m->id);
                     invalidate_results(model);
-                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                     free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                     return -1;
                 }
@@ -4515,7 +4642,7 @@ int stress_solve(StressModel* model) {
             solve_banded_cholesky_upper(U_packed, scale, num_free, half_bw, F_sub, U_sub) != 0) {
             set_error(model, STRESS_ERR_SINGULAR, "Stiffness matrix is singular or ill-conditioned");
             invalidate_results(model);
-            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
             free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
@@ -4527,7 +4654,7 @@ int stress_solve(StressModel* model) {
         if (!lc->displacements_6 || !lc->reactions_6 || !lc->displacements || !lc->reactions) {
             invalidate_results(model);
             set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating results");
-            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
             free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
@@ -4545,7 +4672,7 @@ int stress_solve(StressModel* model) {
             if ((size_t)nm > SIZE_MAX / 12) {
                 invalidate_results(model);
                 set_error(model, STRESS_ERR_NOMEM, "Too many members");
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4554,7 +4681,7 @@ int stress_solve(StressModel* model) {
             if (!lc->member_forces_12 || !lc->member_forces) {
                 invalidate_results(model);
                 set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member forces");
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4658,7 +4785,7 @@ int stress_solve(StressModel* model) {
             (nm > 0 && (!lc->member_forces_12 || !lc->member_forces))) {
             invalidate_results(model);
             set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating combination results");
-            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
             free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
@@ -4669,7 +4796,7 @@ int stress_solve(StressModel* model) {
                 !model->load_cases[src_idx].displacements_6) {
                 invalidate_results(model);
                 set_error(model, STRESS_ERR_LOAD, "Invalid load combination reference %zu", src_idx);
-                free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                 free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                 return -1;
             }
@@ -4713,7 +4840,7 @@ int stress_solve(StressModel* model) {
                         !isfinite(lc->reactions_6[b + (size_t)comp])) {
                         invalidate_results(model);
                         set_error(model, STRESS_ERR_SINGULAR, "Result overflow during unit conversion");
-                        free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                         free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                         return -1;
                     }
@@ -4736,7 +4863,7 @@ int stress_solve(StressModel* model) {
                             !isfinite(lc->member_forces_12[off + 3 + (size_t)k])) {
                             invalidate_results(model);
                             set_error(model, STRESS_ERR_SINGULAR, "Result overflow during unit conversion");
-                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                                                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
                             free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
                             return -1;
                         }
@@ -4748,6 +4875,44 @@ int stress_solve(StressModel* model) {
                 lc->member_forces[(size_t)i * 6 + 3] = lc->member_forces_12[b + 8];
                 lc->member_forces[(size_t)i * 6 + 4] = lc->member_forces_12[b + 9];
                 lc->member_forces[(size_t)i * 6 + 5] = lc->member_forces_12[b + 10];
+            }
+        }
+    }
+
+    if (nm > 0) {
+        int any_seg = (model->segments > 0);
+        for (int i = 0; i < nm && !any_seg; i++) {
+            if (model->members[i].has_segments && model->members[i].segments > 0) any_seg = 1;
+        }
+        if (any_seg) {
+            for (size_t c = 0; c < model->num_load_cases; c++) {
+                LoadCase* lc = &model->load_cases[c];
+                lc->member_segments = calloc((size_t)nm, sizeof(*lc->member_segments));
+                if (!lc->member_segments) {
+                    invalidate_results(model);
+                    set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating segment tables");
+                    free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                    free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
+                    return -1;
+                }
+                lc->num_member_segments = (size_t)nm;
+                for (int i = 0; i < nm; i++) {
+                    int n_seg = model->members[i].has_segments ? model->members[i].segments : model->segments;
+                    if (n_seg <= 0) continue;
+                    size_t needed = stress_model_eval_member_segments(model, c, i, n_seg, NULL, 0);
+                    if (needed > 0) {
+                        lc->member_segments[i].stations = malloc(needed * sizeof(StressSegmentForce));
+                        if (!lc->member_segments[i].stations) {
+                            invalidate_results(model);
+                            set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating segment stations");
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
+                            return -1;
+                        }
+                        lc->member_segments[i].count = stress_model_eval_member_segments(
+                            model, c, i, n_seg, lc->member_segments[i].stations, needed);
+                    }
+                }
             }
         }
     }
@@ -6101,4 +6266,522 @@ double stress_snap_zero(double value, int n_dec) {
     double thresh = 0.5 * pow(10.0, -(double)n_dec);
     if (fabs(value) <= thresh) return 0.0;
     return value;
+}
+
+/* =========================================================================
+ * Phase 6: Intermediate Member Forces (SEGMENTS) & Plotting Projections
+ * ========================================================================= */
+
+int stress_model_get_segments(const StressModel* model) {
+    return model ? model->segments : 0;
+}
+
+int stress_model_set_segments(StressModel* model, int num_segments) {
+    if (!model || num_segments < 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid SEGMENTS count %d", num_segments);
+        return -1;
+    }
+    model->segments = num_segments;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_member_get_segments(const Member* member) {
+    return (member && member->has_segments) ? member->segments : 0;
+}
+
+int stress_model_set_member_segments(StressModel* model, int index, int num_segments) {
+    if (!model || index < 0 || index >= model->num_members || num_segments < 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index or SEGMENTS count");
+        return -1;
+    }
+    model->members[index].segments = num_segments;
+    model->members[index].has_segments = 1;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+size_t stress_model_get_num_member_segment_stations(const StressModel* model,
+                                                    size_t case_idx, int member_index) {
+    if (!model || case_idx >= model->num_load_cases ||
+        member_index < 0 || member_index >= model->num_members) {
+        return 0;
+    }
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (!lc->member_segments || (size_t)member_index >= lc->num_member_segments) return 0;
+    return lc->member_segments[member_index].count;
+}
+
+const StressSegmentForce* stress_model_get_member_segment_forces(const StressModel* model,
+                                                                 size_t case_idx, int member_index) {
+    if (!model || case_idx >= model->num_load_cases ||
+        member_index < 0 || member_index >= model->num_members) {
+        return NULL;
+    }
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (!lc->member_segments || (size_t)member_index >= lc->num_member_segments) return NULL;
+    return lc->member_segments[member_index].stations;
+}
+
+static void hibbard_shell_sort_doubles(double* arr, size_t n) {
+    if (!arr || n < 2) return;
+    size_t h = 1;
+    while (2 * h + 1 <= n) h = 2 * h + 1;
+    while (h >= 1) {
+        for (size_t i = h; i < n; i++) {
+            double v = arr[i];
+            size_t j = i;
+            while (j >= h && arr[j - h] > v) {
+                arr[j] = arr[j - h];
+                j -= h;
+            }
+            arr[j] = v;
+        }
+        h = (h - 1) / 2;
+    }
+}
+
+static int push_station(double** arr, size_t* count, size_t* cap, double x) {
+    if (*count >= *cap) {
+        size_t new_cap = (*cap == 0) ? 16 : (*cap * 2);
+        double* tmp = realloc(*arr, new_cap * sizeof(double));
+        if (!tmp) return -1;
+        *arr = tmp;
+        *cap = new_cap;
+    }
+    (*arr)[(*count)++] = x;
+    return 0;
+}
+
+static int collect_case_discontinuities(const StressModel* model, size_t case_idx,
+                                        int mid, double L,
+                                        double** arr, size_t* count, size_t* cap) {
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (lc->is_combination) {
+        for (int t = 0; t < lc->num_comb_terms; t++) {
+            if (lc->comb_terms[t].factor != 0.0 && lc->comb_terms[t].case_idx < model->num_load_cases &&
+                lc->comb_terms[t].case_idx != case_idx) {
+                if (collect_case_discontinuities(model, lc->comb_terms[t].case_idx,
+                                                 mid, L, arr, count, cap) != 0) {
+                    return -1;
+                }
+            }
+        }
+        return 0;
+    }
+    for (int j = 0; j < lc->num_member_loads; j++) {
+        const MemberLoad* ml = &lc->member_loads[j];
+        if (ml->mid != mid) continue;
+        char eff_t = ml->type;
+        if (ml->type == 'G') {
+            eff_t = (ml->dist[0] > 1.5) ? 'C' : ((ml->dist[0] > 0.5) ? 'L' : 'U');
+        }
+        if (eff_t == 'C' || ml->type == 'M') {
+            double x1 = (ml->num_vals <= 1) ? (0.5 * L) : ml->vals[1];
+            if (x1 > 0.0 && x1 < L && push_station(arr, count, cap, x1) != 0) return -1;
+        } else if (eff_t == 'U') {
+            if (ml->num_vals >= 3 && !(ml->vals[1] == 0.0 && ml->vals[2] == 0.0)) {
+                double la = ml->vals[1], lb = ml->vals[2];
+                if (la > 0.0 && la < L && push_station(arr, count, cap, la) != 0) return -1;
+                if (lb > 0.0 && lb < L && push_station(arr, count, cap, lb) != 0) return -1;
+            }
+        } else if (eff_t == 'L') {
+            if (ml->num_vals >= 4 && !(ml->vals[2] == 0.0 && ml->vals[3] == 0.0)) {
+                double la = ml->vals[2], lb = ml->vals[3];
+                if (la > 0.0 && la < L && push_station(arr, count, cap, la) != 0) return -1;
+                if (lb > 0.0 && lb < L && push_station(arr, count, cap, lb) != 0) return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int build_member_stations(const StressModel* model, size_t case_idx, int mid,
+                                 double L, int n_seg, double** out_xs, size_t* out_n) {
+    double* xs = NULL;
+    size_t count = 0, cap = 0;
+    for (int k = 0; k <= n_seg; k++) {
+        double x = (k == n_seg) ? L : (((double)k / (double)n_seg) * L);
+        if (push_station(&xs, &count, &cap, x) != 0) { free(xs); return -1; }
+    }
+    if (collect_case_discontinuities(model, case_idx, mid, L, &xs, &count, &cap) != 0) {
+        free(xs);
+        return -1;
+    }
+    hibbard_shell_sort_doubles(xs, count);
+    double tol = 1e-6 * L;
+    size_t unique_n = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (unique_n == 0) {
+            xs[unique_n++] = xs[i];
+        } else if (xs[i] - xs[unique_n - 1] > tol) {
+            xs[unique_n++] = xs[i];
+        } else if (i == count - 1) {
+            xs[unique_n - 1] = L;
+        }
+    }
+    if (unique_n > 0) {
+        xs[0] = 0.0;
+        if (unique_n > 1) xs[unique_n - 1] = L;
+    }
+    *out_xs = xs;
+    *out_n = unique_n;
+    return 0;
+}
+
+static void accum_dist_cut(char axis, double wa, double wb, double la, double lb,
+                           double x, double out_f[6]) {
+    if (x <= la || lb <= la) return;
+    double xt = (x < lb) ? x : lb;
+    double dx_s = xt - la;
+    double c = lb - la;
+    double w_xt = wa + (wb - wa) * (dx_s / c);
+    double R_f = 0.5 * (wa + w_xt) * dx_s;
+    double m_arm = R_f * (x - la) -
+                   (wa * 0.5 * dx_s * dx_s + (w_xt - wa) * dx_s * dx_s / 3.0);
+    if (axis == 'X') {
+        out_f[0] -= R_f;
+    } else if (axis == 'Y') {
+        out_f[1] -= R_f;
+        out_f[5] += m_arm;
+    } else if (axis == 'Z') {
+        out_f[2] -= R_f;
+        out_f[4] -= m_arm;
+    }
+}
+
+static void accum_point_force_cut(char axis, double P, double x1, double L,
+                                  double x, double out_f[6]) {
+    if (x <= x1 + 1e-9 * L) return;
+    double arm = x - x1;
+    if (axis == 'X') {
+        out_f[0] -= P;
+    } else if (axis == 'Y') {
+        out_f[1] -= P;
+        out_f[5] += P * arm;
+    } else if (axis == 'Z') {
+        out_f[2] -= P;
+        out_f[4] -= P * arm;
+    }
+}
+
+static void eval_primary_case_cut_base(const StressModel* model, size_t case_idx,
+                                       int member_index, double L, double R[3][3],
+                                       double dx, double dy, double dz,
+                                       double f_disp_inv, double f_force_inv,
+                                       double x, double out_f[6]) {
+    const LoadCase* lc = &model->load_cases[case_idx];
+    const Member* m = &model->members[member_index];
+    const double* mf = &lc->member_forces_12[(size_t)member_index * 12];
+    double f_mom_inv = f_disp_inv * f_force_inv;
+
+    double fx1 = mf[0] * f_force_inv;
+    double fy1 = mf[1] * f_force_inv;
+    double fz1 = mf[2] * f_force_inv;
+    double mx1 = mf[3] * f_mom_inv;
+    double my1 = mf[4] * f_mom_inv;
+    double mz1 = mf[5] * f_mom_inv;
+
+    out_f[0] = -fx1;
+    out_f[1] = -fy1;
+    out_f[2] = -fz1;
+    out_f[3] = -mx1;
+    out_f[4] = -my1 - fz1 * x;
+    out_f[5] = -mz1 + fy1 * x;
+
+    for (int j = 0; j < lc->num_member_loads; j++) {
+        const MemberLoad* ml = &lc->member_loads[j];
+        if (ml->mid != m->id) continue;
+        if (ml->type == 'U' || ml->type == 'L') {
+            double wa = ml->vals[0];
+            double wb = (ml->type == 'U') ? wa : ml->vals[1];
+            double la = 0.0, lb = L;
+            if (ml->type == 'U' && ml->num_vals >= 3 && !(ml->vals[1] == 0.0 && ml->vals[2] == 0.0)) {
+                la = ml->vals[1]; lb = ml->vals[2];
+            } else if (ml->type == 'L' && ml->num_vals >= 4 && !(ml->vals[2] == 0.0 && ml->vals[3] == 0.0)) {
+                la = ml->vals[2]; lb = ml->vals[3];
+            }
+            if (!ml->has_angle || ml->axis == 'X') {
+                accum_dist_cut(ml->axis, wa, wb, la, lb, x, out_f);
+            } else {
+                double ang = ml->angle_deg * (STRESS_DOS_PI / 180.0);
+                double s = sin(ang), c = cos(ang);
+                accum_dist_cut(ml->axis, wa * s, wb * s, la, lb, x, out_f);
+                accum_dist_cut('X', wa * c, wb * c, la, lb, x, out_f);
+            }
+        } else if (ml->type == 'C') {
+            double P = ml->vals[0];
+            double x1 = (ml->num_vals <= 1) ? (0.5 * L) : ml->vals[1];
+            if (!ml->has_angle || ml->axis == 'X') {
+                accum_point_force_cut(ml->axis, P, x1, L, x, out_f);
+            } else {
+                double ang = ml->angle_deg * (STRESS_DOS_PI / 180.0);
+                accum_point_force_cut(ml->axis, P * sin(ang), x1, L, x, out_f);
+                accum_point_force_cut('X', P * cos(ang), x1, L, x, out_f);
+            }
+        } else if (ml->type == 'M') {
+            double M0 = ml->vals[0];
+            double x1 = (ml->num_vals <= 1) ? (0.5 * L) : ml->vals[1];
+            if (x > x1 + 1e-9 * L) {
+                if (ml->axis == 'X') out_f[3] -= M0;
+                else if (ml->axis == 'Y') out_f[4] -= M0;
+                else if (ml->axis == 'Z') out_f[5] -= M0;
+            }
+        } else if (ml->type == 'W') {
+            double dens = m->has_density ? m->density : (model->has_density ? model->density : 0.0);
+            int ax_idx = (ml->axis == 'X') ? 0 : ((ml->axis == 'Y') ? 1 : 2);
+            double qg = -ml->vals[0] * dens * m->ax;
+            static const char axes[3] = {'X', 'Y', 'Z'};
+            for (int k = 0; k < 3; k++) {
+                double ql = R[k][ax_idx] * qg;
+                if (fabs(ql) > 0.0) accum_dist_cut(axes[k], ql, ql, 0.0, L, x, out_f);
+            }
+        } else if (ml->type == 'G') {
+            int ax_idx = (ml->axis == 'X') ? 0 : ((ml->axis == 'Y') ? 1 : 2);
+            double c_ax = (ax_idx == 0 ? dx : (ax_idx == 1 ? dy : dz)) / L;
+            double proj = sqrt(fmax(0.0, 1.0 - c_ax * c_ax));
+            char sub_t = (ml->dist[0] > 1.5) ? 'C' : ((ml->dist[0] > 0.5) ? 'L' : 'U');
+            static const char axes[3] = {'X', 'Y', 'Z'};
+            for (int k = 0; k < 3; k++) {
+                double dir = R[k][ax_idx] * proj;
+                if (fabs(dir) == 0.0) continue;
+                if (sub_t == 'C') {
+                    double x1 = (ml->num_vals <= 1) ? (0.5 * L) : ml->vals[1];
+                    accum_point_force_cut(axes[k], ml->vals[0] * dir, x1, L, x, out_f);
+                } else {
+                    double wa = ml->vals[0] * dir;
+                    double wb = (sub_t == 'U') ? wa : (ml->vals[1] * dir);
+                    double la = 0.0, lb = L;
+                    if (sub_t == 'U' && ml->num_vals >= 3 && !(ml->vals[1] == 0.0 && ml->vals[2] == 0.0)) {
+                        la = ml->vals[1]; lb = ml->vals[2];
+                    } else if (sub_t == 'L' && ml->num_vals >= 4 && !(ml->vals[2] == 0.0 && ml->vals[3] == 0.0)) {
+                        la = ml->vals[2]; lb = ml->vals[3];
+                    }
+                    accum_dist_cut(axes[k], wa, wb, la, lb, x, out_f);
+                }
+            }
+        }
+    }
+}
+
+static void eval_case_cut_base(const StressModel* model, size_t case_idx,
+                               int member_index, double L, double R[3][3],
+                               double dx, double dy, double dz,
+                               double f_disp_inv, double f_force_inv,
+                               double x, double out_f[6]) {
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (!lc->is_combination) {
+        eval_primary_case_cut_base(model, case_idx, member_index, L, R, dx, dy, dz,
+                                   f_disp_inv, f_force_inv, x, out_f);
+        return;
+    }
+    for (int k = 0; k < 6; k++) out_f[k] = 0.0;
+    for (int t = 0; t < lc->num_comb_terms; t++) {
+        double fac = lc->comb_terms[t].factor;
+        size_t src_c = lc->comb_terms[t].case_idx;
+        if (src_c >= model->num_load_cases || src_c == case_idx) continue;
+        double f_sub[6];
+        eval_case_cut_base(model, src_c, member_index, L, R, dx, dy, dz,
+                           f_disp_inv, f_force_inv, x, f_sub);
+        for (int k = 0; k < 6; k++) out_f[k] += fac * f_sub[k];
+    }
+}
+
+size_t stress_model_eval_member_segments(const StressModel* model, size_t case_idx,
+                                         int member_index, int num_segments,
+                                         StressSegmentForce* out_stations,
+                                         size_t max_stations) {
+    if (!model || case_idx >= model->num_load_cases ||
+        member_index < 0 || member_index >= model->num_members || num_segments <= 0) {
+        return 0;
+    }
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (!lc->member_forces_12) return 0;
+
+    const Member* m = &model->members[member_index];
+    int idx1 = find_joint_index(model, m->j1_id);
+    int idx2 = find_joint_index(model, m->j2_id);
+    if (idx1 < 0 || idx2 < 0) return 0;
+
+    double dx = model->joints[idx2].x - model->joints[idx1].x;
+    double dy = model->joints[idx2].y - model->joints[idx1].y;
+    double dz = model->joints[idx2].z - model->joints[idx1].z;
+    double L = sqrt(dx * dx + dy * dy + dz * dz);
+    if (L <= 1e-12) return 0;
+
+    double* xs = NULL;
+    size_t n_st = 0;
+    if (build_member_stations(model, case_idx, m->id, L, num_segments, &xs, &n_st) != 0) {
+        return 0;
+    }
+
+    if (out_stations && max_stations > 0) {
+        double R[3][3];
+        build_member_rotation_3d(dx, dy, dz, L, m->beta * (STRESS_DOS_PI / 180.0), R);
+        double f_disp = length_unit_factor(model->base_len, model->out_len);
+        double f_force = force_unit_factor(model->base_force, model->out_force);
+        double f_mom = f_disp * f_force;
+        double f_disp_inv = 1.0 / f_disp;
+        double f_force_inv = 1.0 / f_force;
+
+        size_t copy_n = (n_st < max_stations) ? n_st : max_stations;
+        for (size_t s = 0; s < copy_n; s++) {
+            double f_base[6];
+            eval_case_cut_base(model, case_idx, member_index, L, R, dx, dy, dz,
+                               f_disp_inv, f_force_inv, xs[s], f_base);
+            out_stations[s].x = xs[s] * f_disp;
+            out_stations[s].forces[0] = f_base[0] * f_force;
+            out_stations[s].forces[1] = f_base[1] * f_force;
+            out_stations[s].forces[2] = f_base[2] * f_force;
+            out_stations[s].forces[3] = f_base[3] * f_mom;
+            out_stations[s].forces[4] = f_base[4] * f_mom;
+            out_stations[s].forces[5] = f_base[5] * f_mom;
+        }
+    }
+    free(xs);
+    return n_st;
+}
+
+double stress_model_auto_disp_scale(const StressModel* model, size_t case_idx,
+                                    double target_fraction) {
+    if (!model || model->num_joints <= 0) return 1.0;
+    const double* d6 = stress_model_get_case_displacements_6(model, case_idx);
+    if (!d6) return 1.0;
+    if (target_fraction <= 0.0 || !isfinite(target_fraction)) target_fraction = 0.10;
+
+    double f_disp = length_unit_factor(model->base_len, model->out_len);
+    double min_x = model->joints[0].x * f_disp, max_x = min_x;
+    double min_y = model->joints[0].y * f_disp, max_y = min_y;
+    double min_z = model->joints[0].z * f_disp, max_z = min_z;
+    double max_u = 0.0;
+    for (int i = 0; i < model->num_joints; i++) {
+        double x = model->joints[i].x * f_disp;
+        double y = model->joints[i].y * f_disp;
+        double z = model->joints[i].z * f_disp;
+        if (x < min_x) min_x = x;
+        if (x > max_x) max_x = x;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+        if (z < min_z) min_z = z;
+        if (z > max_z) max_z = z;
+        double ux = d6[(size_t)i * 6 + 0];
+        double uy = d6[(size_t)i * 6 + 1];
+        double uz = d6[(size_t)i * 6 + 2];
+        double um = sqrt(ux * ux + uy * uy + uz * uz);
+        if (um > max_u) max_u = um;
+    }
+    double dx = max_x - min_x, dy = max_y - min_y, dz = max_z - min_z;
+    double diag = sqrt(dx * dx + dy * dy + dz * dz);
+    if (max_u <= 1e-15 || diag <= 1e-15) return 1.0;
+    return (target_fraction * diag) / max_u;
+}
+
+int stress_model_compute_deformed_coords(const StressModel* model, size_t case_idx,
+                                         double disp_scale, double* out_xyz) {
+    if (!model || !out_xyz || !isfinite(disp_scale) || model->num_joints <= 0) return -1;
+    const double* d6 = stress_model_get_case_displacements_6(model, case_idx);
+    if (!d6) return -1;
+    double f_disp = length_unit_factor(model->base_len, model->out_len);
+    for (int i = 0; i < model->num_joints; i++) {
+        out_xyz[(size_t)i * 3 + 0] = model->joints[i].x * f_disp + disp_scale * d6[(size_t)i * 6 + 0];
+        out_xyz[(size_t)i * 3 + 1] = model->joints[i].y * f_disp + disp_scale * d6[(size_t)i * 6 + 1];
+        out_xyz[(size_t)i * 3 + 2] = model->joints[i].z * f_disp + disp_scale * d6[(size_t)i * 6 + 2];
+    }
+    return 0;
+}
+
+int stress_project_point(StressPlotView view, double x, double y, double z,
+                       double* out_u, double* out_v) {
+    if (!out_u || !out_v || !isfinite(x) || !isfinite(y) || !isfinite(z)) return -1;
+    switch (view) {
+        case STRESS_VIEW_OBLIQUE_3D:
+            *out_u = x - 0.8660254 * z;
+            *out_v = y - 0.5 * z;
+            return 0;
+        case STRESS_VIEW_XY:
+            *out_u = x;
+            *out_v = y;
+            return 0;
+        case STRESS_VIEW_XZ:
+            *out_u = x;
+            *out_v = -z;
+            return 0;
+        case STRESS_VIEW_YZ:
+            *out_u = -z;
+            *out_v = y;
+            return 0;
+        default:
+            return -1;
+    }
+}
+
+int stress_model_project_joints(const StressModel* model, size_t case_idx,
+                                double disp_scale, StressPlotView view, double* out_uv) {
+    if (!model || !out_uv || !isfinite(disp_scale) || model->num_joints < 0) return -1;
+    double f_disp = length_unit_factor(model->base_len, model->out_len);
+    const double* d6 = NULL;
+    if (disp_scale != 0.0) {
+        d6 = stress_model_get_case_displacements_6(model, case_idx);
+        if (!d6) return -1;
+    }
+    for (int i = 0; i < model->num_joints; i++) {
+        double x = model->joints[i].x * f_disp + (d6 ? disp_scale * d6[(size_t)i * 6 + 0] : 0.0);
+        double y = model->joints[i].y * f_disp + (d6 ? disp_scale * d6[(size_t)i * 6 + 1] : 0.0);
+        double z = model->joints[i].z * f_disp + (d6 ? disp_scale * d6[(size_t)i * 6 + 2] : 0.0);
+        if (stress_project_point(view, x, y, z, &out_uv[(size_t)i * 2 + 0],
+                                 &out_uv[(size_t)i * 2 + 1]) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int stress_compute_member_label(double u1, double v1, double u2, double v2,
+                                StressMemberLabelPlacement* out) {
+    if (!out || !isfinite(u1) || !isfinite(v1) || !isfinite(u2) || !isfinite(v2)) return -1;
+    out->mid_u = 0.5 * (u1 + u2);
+    out->mid_v = 0.5 * (v1 + v2);
+    double du = fabs(u2 - u1);
+    double dv = fabs(v2 - v1);
+    double theta = (du == 0.0 && dv == 0.0)
+                       ? 0.0
+                       : ((du == 0.0) ? (0.5 * STRESS_DOS_PI) : atan(dv / du));
+    out->angle_deg = theta * (180.0 / STRESS_DOS_PI);
+    out->offset_u = sin(theta);
+    out->offset_v = cos(theta);
+    return 0;
+}
+
+int stress_nice_axis_scale(double v_min, double v_max, int num_ticks, StressAxisScale* out) {
+    if (!out || !isfinite(v_min) || !isfinite(v_max) || num_ticks <= 0 || v_min > v_max) {
+        return -1;
+    }
+    if (v_max == v_min) {
+        double pad = (v_min == 0.0) ? 0.5 : 0.05 * fabs(v_min);
+        v_min -= pad;
+        v_max += pad;
+    }
+    static const double mant[7] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0};
+    double raw = (v_max - v_min) / (double)num_ticks;
+    int k0 = (int)floor(log10(raw));
+    for (int k = k0 - 1; k <= k0 + 3; k++) {
+        double pow10k = pow(10.0, (double)k);
+        for (int m = 0; m < 7; m++) {
+            double step = mant[m] * pow10k;
+            double q = floor(v_min / step + 1e-12);
+            double a_min = step * q;
+            if (a_min > v_min) a_min = step * (q - 1.0);
+            double a_max = a_min + (double)num_ticks * step;
+            if (a_max >= v_max - 1e-12 * step) {
+                out->axis_min = a_min;
+                out->axis_max = a_max;
+                out->step = step;
+                out->num_ticks = num_ticks;
+                return 0;
+            }
+        }
+    }
+    return -1;
 }

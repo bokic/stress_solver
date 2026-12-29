@@ -326,6 +326,62 @@ STRESS_API int stress_model_set_member_section_aisc(
     StressModel* model, int index, const char* designation,
     double bt, double tt, double bb, double tb);
 
+typedef struct StressSegmentForce {
+    double x;         /* Station distance from member start joint [0, L] in output length units */
+    double forces[6]; /* Internal [Fx, Fy, Fz, Mx, My, Mz] at cut x in output force/moment units */
+} StressSegmentForce;
+
+typedef enum StressPlotView {
+    STRESS_VIEW_OBLIQUE_3D = 0, /* u = x - 0.8660254*z, v = y - 0.5*z */
+    STRESS_VIEW_XY         = 1, /* u = x,  v = y  */
+    STRESS_VIEW_XZ         = 2, /* u = x,  v = -z */
+    STRESS_VIEW_YZ         = 3  /* u = -z, v = y  */
+} StressPlotView;
+
+typedef struct StressMemberLabelPlacement {
+    double mid_u;
+    double mid_v;
+    double angle_deg;
+    double offset_u;
+    double offset_v;
+} StressMemberLabelPlacement;
+
+typedef struct StressAxisScale {
+    double axis_min;
+    double axis_max;
+    double step;
+    int num_ticks;
+} StressAxisScale;
+
+/* Member intermediate forces (SEGMENTS) */
+STRESS_API int stress_model_get_segments(const StressModel* model);
+STRESS_API int stress_model_set_segments(StressModel* model, int num_segments);
+STRESS_API int stress_member_get_segments(const Member* member);
+STRESS_API int stress_model_set_member_segments(StressModel* model, int index, int num_segments);
+
+STRESS_API size_t stress_model_get_num_member_segment_stations(
+    const StressModel* model, size_t case_idx, int member_index);
+STRESS_API const StressSegmentForce* stress_model_get_member_segment_forces(
+    const StressModel* model, size_t case_idx, int member_index);
+STRESS_API size_t stress_model_eval_member_segments(
+    const StressModel* model, size_t case_idx, int member_index, int num_segments,
+    StressSegmentForce* out_stations, size_t max_stations);
+
+/* 3D-to-2D plotting projections & axis scaling helpers */
+STRESS_API double stress_model_auto_disp_scale(
+    const StressModel* model, size_t case_idx, double target_fraction);
+STRESS_API int stress_model_compute_deformed_coords(
+    const StressModel* model, size_t case_idx, double disp_scale, double* out_xyz);
+STRESS_API int stress_project_point(
+    StressPlotView view, double x, double y, double z, double* out_u, double* out_v);
+STRESS_API int stress_model_project_joints(
+    const StressModel* model, size_t case_idx, double disp_scale,
+    StressPlotView view, double* out_uv);
+STRESS_API int stress_compute_member_label(
+    double u1, double v1, double u2, double v2, StressMemberLabelPlacement* out);
+STRESS_API int stress_nice_axis_scale(
+    double v_min, double v_max, int num_ticks, StressAxisScale* out);
+
 #ifdef __cplusplus
 }
 #endif

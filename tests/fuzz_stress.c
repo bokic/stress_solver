@@ -101,6 +101,19 @@ static void verify_solved_invariants(const StressModel* m) {
                 }
             }
         }
+        for (int i = 0; i < nm; i++) {
+            size_t n_st = stress_model_get_num_member_segment_stations(m, lc_idx, i);
+            const StressSegmentForce* st = stress_model_get_member_segment_forces(m, lc_idx, i);
+            if (n_st > 0) {
+                FUZZ_ASSERT(st != NULL);
+                FUZZ_ASSERT(st[0].x == 0.0);
+                for (size_t s = 0; s < n_st; s++) {
+                    FUZZ_ASSERT(isfinite(st[s].x));
+                    if (s > 0) FUZZ_ASSERT(st[s].x > st[s - 1].x);
+                    for (int k = 0; k < 6; k++) FUZZ_ASSERT(isfinite(st[s].forces[k]));
+                }
+            }
+        }
     }
     for (int i = 0; i < nm; i++) {
         const Member* mem = stress_model_get_member(m, i);
@@ -125,6 +138,14 @@ static void touch_all_getters(const StressModel* m) {
     (void)stress_model_get_output_length_unit(m);
     (void)stress_model_get_output_force_unit(m);
     (void)stress_model_get_output_angle_unit(m);
+    (void)stress_model_get_segments(m);
+    for (int i = 0; i < stress_model_get_num_members(m); i++) {
+        (void)stress_member_get_segments(stress_model_get_member(m, i));
+    }
+    StressAxisScale ax_dbg;
+    (void)stress_nice_axis_scale(-1.0, 1.0, 4, &ax_dbg);
+    StressMemberLabelPlacement lbl_dbg;
+    (void)stress_compute_member_label(0.0, 0.0, 1.0, 1.0, &lbl_dbg);
     (void)stress_model_get_max_joints(m);
     (void)stress_model_get_max_members(m);
     (void)stress_model_get_max_joint_loads(m);
@@ -563,6 +584,11 @@ int main(int argc, char** argv) {
         "JOINT COOR\n1 0 0 SUPPORT\n2 100 0\n3 200 0\nMEMB INCI\n1 1 2\n2 2 3\n"
         "MEMBER PROPERTIES\n1 GIRDER 10 1 20 0.5 10 1\n2 ANGLE 6 4 1/2\n"
         "JOINT LOADS\n3 FORCE Y -5\nSOLVE\n",
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2e7\nJOINT COOR\n"
+        "1 0 0 SUPPORT\n2 10 0 SUPPORT\nMEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 IZ 1e-3\nSEGMENTS 4\n"
+        "LOADING L1\nMEMBER LOADS\n1 FORCE Y UNIFORM -10\n1 FORCE Y CONCENTRATED -5 3.5\n"
+        "LOADING COMBINATION C1\n1 1.5\nSOLVE\n",
         "TYPE PLANE GRID\nCONSTANTS\nE 2.0e7 1 THRU 1\nE 1.0e7 ALL BUT 1\n"
         "JOINT COOR\n1 4 0 SUPPORT\n2 0 0\n3 -4 0\nMEMB INCI\n1 1 2\n2 2 3\n"
         "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1e-3 IX 1e-3\n"

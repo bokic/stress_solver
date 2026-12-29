@@ -2068,6 +2068,124 @@ static void test_aisc_shapes_and_cover_plates(void) {
     stress_free(m);
 }
 
+static void test_intermediate_member_segments(void) {
+    /* Simply-supported beam L=10 ft, Case 0: uniform wy=-12, Case 1: point Py=-20 at x1=3.7,
+       Case 2: COMBINE 1.0*Case0 + 1.0*Case1, OUTPUT UNITS INCHES KIPS, SEGMENTS 4 */
+    const char* dat =
+        "TYPE PLANE FRAME XY\n"
+        "UNITS FEET KIPS\n"
+        "CONSTANTS E 4176000.0\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 10 0 SUPPORT\n"
+        "JOINT RELEASES\n"
+        "1 MOMENT Z\n"
+        "2 FORCE X MOMENT Z\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AX 0.2 IZ 0.005\n"
+        "SEGMENTS 4\n"
+        "LOADING UNIF\n"
+        "MEMBER LOADS\n"
+        "1 FORCE Y UNIFORM -12.0\n"
+        "LOADING POINT\n"
+        "MEMBER LOADS\n"
+        "1 FORCE Y CONCENTRATED -20.0 3.7\n"
+        "LOADING COMBINATION BOTH\n"
+        "1 1.0 2 1.0\n"
+        "SOLVE\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m && stress_solve(m) == 0);
+    CHECK(stress_model_get_segments(m) == 4);
+
+    /* Case 0: 5 uniform stations {0, 2.5, 5.0, 7.5, 10.0} */
+    CHECK(stress_model_get_num_member_segment_stations(m, 0, 0) == 5);
+    const StressSegmentForce* s0 = stress_model_get_member_segment_forces(m, 0, 0);
+    CHECK(s0 != NULL);
+    /* R1y = 60 -> V(x) = -60 + 12*x? Wait: f_start[1]=+60, cut out_f[1] = -60 - (-12)*x = -60 + 12x;
+       Mz(x) = -0 + 60*x - 12*x^2/2 = 60*x - 6*x^2 -> max at x=5: 150 */
+    CHECK(approx(s0[0].x, 0.0, 1e-12) && approx(s0[0].forces[1], -60.0, 1e-9) && approx(s0[0].forces[5], 0.0, 1e-9));
+    CHECK(approx(s0[2].x, 5.0, 1e-12) && approx(s0[2].forces[1], 0.0, 1e-9) && approx(s0[2].forces[5], 150.0, 1e-9));
+    CHECK(approx(s0[4].x, 10.0, 1e-12) && approx(s0[4].forces[1], 60.0, 1e-9) && approx(s0[4].forces[5], 0.0, 1e-9));
+
+    /* Case 1: {0, 2.5, 3.7, 5.0, 7.5, 10.0} -> 6 stations */
+    CHECK(stress_model_get_num_member_segment_stations(m, 1, 0) == 6);
+    const StressSegmentForce* s1 = stress_model_get_member_segment_forces(m, 1, 0);
+    CHECK(approx(s1[2].x, 3.7, 1e-9));
+    /* R1y = 20 * 6.3 / 10 = 12.6; Mz(3.7) = 12.6 * 3.7 = 46.62 */
+    CHECK(approx(s1[2].forces[1], -12.6, 1e-9));
+    CHECK(approx(s1[2].forces[5], 46.62, 1e-9));
+    CHECK(approx(s1[3].x, 5.0, 1e-9) && approx(s1[3].forces[1], 7.4, 1e-9));
+    CHECK(approx(s1[3].forces[5], 12.6 * 5.0 - 20.0 * 1.3, 1e-9));
+
+    /* Case 2 (COMBINE): 6 stations, exact linear superposition */
+    CHECK(stress_model_get_num_member_segment_stations(m, 2, 0) == 6);
+    const StressSegmentForce* s2 = stress_model_get_member_segment_forces(m, 2, 0);
+    CHECK(approx(s2[2].x, 3.7, 1e-9));
+    CHECK(approx(s2[2].forces[5], (60.0 * 3.7 - 6.0 * 3.7 * 3.7) + 46.62, 1e-9));
+
+    /* Output unit scaling check: switch OUTPUT UNITS to INCHES KIPS */
+    CHECK(stress_model_set_output_units(m, STRESS_LEN_INCHES, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES) == 0);
+    CHECK(stress_solve(m) == 0);
+    const StressSegmentForce* s2_in = stress_model_get_member_segment_forces(m, 2, 0);
+    CHECK(approx(s2_in[2].x, 3.7 * 12.0, 1e-9));
+    CHECK(approx(s2_in[2].forces[5], ((60.0 * 3.7 - 6.0 * 3.7 * 3.7) + 46.62) * 12.0, 1e-7));
+    stress_free(m);
+}
+
+static void test_plotting_projections_and_nice_axis(void) {
+    /* Deformed coords & auto scale on cantilever */
+    const char* dat =
+        "TYPE SPACE FRAME\n"
+        "CONSTANTS E 2.0e7\n"
+        "JOINT COOR\n"
+        "1 0 0 0 SUPPORT\n"
+        "2 10 0 0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AX 0.1 IX 1e-3 IY 1e-3 IZ 1e-3\n"
+        "JOINT LOADS\n"
+        "2 FORCE Y -10.0\n"
+        "SOLVE\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m && stress_solve(m) == 0);
+    double auto_s = stress_model_auto_disp_scale(m, 0, 0.10);
+    const double* d6 = stress_model_get_displacements_6(m);
+    CHECK(approx(auto_s * fabs(d6[6 + 1]), 0.10 * 10.0, 1e-9));
+    double xyz[6];
+    CHECK(stress_model_compute_deformed_coords(m, 0, 2.0, xyz) == 0);
+    CHECK(approx(xyz[3], 10.0 + 2.0 * d6[6], 1e-12));
+    CHECK(approx(xyz[4], 2.0 * d6[7], 1e-12));
+    stress_free(m);
+
+    /* 3D-to-2D projections (§12.2) */
+    double u = 0.0, v = 0.0;
+    CHECK(stress_project_point(STRESS_VIEW_OBLIQUE_3D, 3.0, 4.0, 2.0, &u, &v) == 0);
+    CHECK(approx(u, 3.0 - 0.8660254 * 2.0, 1e-12) && approx(v, 4.0 - 0.5 * 2.0, 1e-12));
+    CHECK(stress_project_point(STRESS_VIEW_XY, 3.0, 4.0, 2.0, &u, &v) == 0);
+    CHECK(approx(u, 3.0, 1e-12) && approx(v, 4.0, 1e-12));
+    CHECK(stress_project_point(STRESS_VIEW_XZ, 3.0, 4.0, 2.0, &u, &v) == 0);
+    CHECK(approx(u, 3.0, 1e-12) && approx(v, -2.0, 1e-12));
+    CHECK(stress_project_point(STRESS_VIEW_YZ, 3.0, 4.0, 2.0, &u, &v) == 0);
+    CHECK(approx(u, -2.0, 1e-12) && approx(v, 4.0, 1e-12));
+
+    StressMemberLabelPlacement lbl;
+    CHECK(stress_compute_member_label(0.0, 0.0, 3.0, 4.0, &lbl) == 0);
+    CHECK(approx(lbl.mid_u, 1.5, 1e-12) && approx(lbl.mid_v, 2.0, 1e-12));
+    CHECK(approx(lbl.angle_deg, atan(4.0 / 3.0) * (180.0 / 3.141592653589793), 1e-12));
+    CHECK(approx(lbl.offset_u, 0.8, 1e-12) && approx(lbl.offset_v, 0.6, 1e-12));
+
+    /* Nice axis tick-step rounding (§12.3) */
+    StressAxisScale ax;
+    CHECK(stress_nice_axis_scale(-3.2, 11.4, 5, &ax) == 0);
+    CHECK(approx(ax.step, 4.0, 1e-12));
+    CHECK(ax.axis_min <= -3.2 && ax.axis_max >= 11.4);
+    CHECK(stress_nice_axis_scale(5.0, 5.0, 4, &ax) == 0);
+    CHECK(ax.step > 0.0 && ax.axis_min < 5.0 && ax.axis_max > 5.0);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -2095,6 +2213,8 @@ int main(void) {
     test_dimensional_unit_conversions();
     test_parametric_sections_girder_channel_angle();
     test_aisc_shapes_and_cover_plates();
+    test_intermediate_member_segments();
+    test_plotting_projections_and_nice_axis();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();

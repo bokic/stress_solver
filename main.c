@@ -20,6 +20,37 @@ static int joint_has_reaction_row(const Joint* j) {
     return 0;
 }
 
+static void print_case_segment_forces(const StressModel* model, size_t case_idx, int num_members) {
+    int any_seg = 0;
+    for (int i = 0; i < num_members; i++) {
+        if (stress_model_get_num_member_segment_stations(model, case_idx, i) > 0) {
+            any_seg = 1;
+            break;
+        }
+    }
+    if (!any_seg) return;
+    printf("\nINTERMEDIATE MEMBER FORCES (Local: X, F-X, F-Y, F-Z, M-X, M-Y, M-Z):\n");
+    printf("%-8s %10s %12s %12s %12s %12s %12s %12s\n",
+           "Member", "X", "F-X", "F-Y", "F-Z", "M-X", "M-Y", "M-Z");
+    for (int i = 0; i < num_members; i++) {
+        size_t n_st = stress_model_get_num_member_segment_stations(model, case_idx, i);
+        const StressSegmentForce* st = stress_model_get_member_segment_forces(model, case_idx, i);
+        if (!st || n_st == 0) continue;
+        int mid = stress_member_get_id(stress_model_get_member(model, i));
+        for (size_t s = 0; s < n_st; s++) {
+            printf("%-8d %10.4f %12.2f %12.2f %12.2f %12.2f %12.2f %12.2f\n",
+                   (s == 0) ? mid : 0,
+                   stress_snap_zero(st[s].x, 4),
+                   stress_snap_zero(st[s].forces[0], 2),
+                   stress_snap_zero(st[s].forces[1], 2),
+                   stress_snap_zero(st[s].forces[2], 2),
+                   stress_snap_zero(st[s].forces[3], 2),
+                   stress_snap_zero(st[s].forces[4], 2),
+                   stress_snap_zero(st[s].forces[5], 2));
+        }
+    }
+}
+
 static void stress_print_results(const StressModel* model) {
     int num_joints = stress_model_get_num_joints(model);
     int num_members = stress_model_get_num_members(model);
@@ -68,6 +99,7 @@ static void stress_print_results(const StressModel* model) {
                        stress_snap_zero(mf[5], 2));
             }
         }
+        print_case_segment_forces(model, 0, num_members);
         return;
     }
 
@@ -122,6 +154,7 @@ static void stress_print_results(const StressModel* model) {
                        stress_snap_zero(mf[9], 2), stress_snap_zero(mf[10], 2), stress_snap_zero(mf[11], 2));
             }
         }
+        print_case_segment_forces(model, c, num_members);
     }
 }
 
