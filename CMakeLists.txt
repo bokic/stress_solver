@@ -87,6 +87,7 @@ endif()
 option(BUILD_SHARED_LIBS "Build stress library as a shared library" ON)
 option(STRESS_BUILD_CLI "Build stress command-line executable" ${STRESS_IS_TOP_LEVEL})
 option(STRESS_BUILD_TESTS "Build stress test suite" ${STRESS_IS_TOP_LEVEL})
+option(STRESS_BUILD_EXAMPLES "Build stress example executables" OFF)
 option(STRESS_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(STRESS_ENABLE_FUZZER "Build libFuzzer target (requires Clang)" OFF)
 
@@ -233,6 +234,10 @@ if(STRESS_ENABLE_FUZZER)
     if(MATH_LIBRARY)
         target_link_libraries(fuzz_stress PRIVATE ${MATH_LIBRARY})
     endif()
+endif()
+
+if(STRESS_BUILD_EXAMPLES)
+    add_subdirectory(examples)
 endif()
 
 find_package(Doxygen QUIET)
