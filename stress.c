@@ -21,6 +21,8 @@ struct Member {
     int id;
     int j1_id, j2_id;
     double az, iy, ix;
+    int has_E, has_G;
+    double E, G;
 };
 
 struct JointLoad {
@@ -56,6 +58,7 @@ struct StressModel {
     int max_member_loads;
 
     double E, G;
+    int has_E, has_G;
     char type[32];
 
     double* displacements; // Array of 3*num_joints
@@ -229,6 +232,8 @@ static void reset_model(StressModel* model) {
     model->num_member_loads = 0;
     model->E = 0.0;
     model->G = 0.0;
+    model->has_E = 0;
+    model->has_G = 0;
     model->type[0] = '\0';
 }
 
@@ -303,32 +308,183 @@ typedef struct {
     MemberLoad ml;
 } MloadRule;
 
-static void parse_constants_tokens(const char* p, double* E, double* G, double* nu,
-                                   int* has_E, int* has_G, int* has_nu) {
+typedef struct {
+    int start, end;
+} ConstSpan;
+
+typedef struct {
+    char kind;      /* 'E', 'G', or 'P' (POISSON) */
+    double val;
+    int is_all;     /* 1 for ALL (span_count==0) or ALL BUT (span_count>0) */
+    int span_offset;
+    int span_count;
+} ConstRule;
+
+typedef struct {
+    int has_E;
+    int has_G_exp;
+    double E;
+    double G;
+    double nu;
+} MemMatAcc;
+
+static int next_const_token(const char** p, char* out, size_t cap) {
+    const char* s = *p;
+    while (*s && (isspace((unsigned char)*s) || *s == ',')) s++;
+    if (*s == '\0') {
+        *p = s;
+        return 0;
+    }
+    size_t len = 0;
+    while (*s && !isspace((unsigned char)*s) && *s != ',') {
+        if (len + 1 < cap) out[len++] = *s;
+        s++;
+    }
+    out[len] = '\0';
+    *p = s;
+    return 1;
+}
+
+static int peek_const_token(const char* p, char* out, size_t cap) {
+    return next_const_token(&p, out, cap);
+}
+
+static int is_const_kind(const char* tok, char* out_kind) {
+    if (ci_eq(tok, "E")) { *out_kind = 'E'; return 1; }
+    if (ci_eq(tok, "G")) { *out_kind = 'G'; return 1; }
+    if (ci_prefix4(tok, "POIS")) { *out_kind = 'P'; return 1; }
+    return 0;
+}
+
+static int parse_id_token(const char* tok, int* out_id) {
+    char* ep = NULL;
+    long v = strtol(tok, &ep, 10);
+    if (ep == tok || *ep != '\0' || v < 0 || v > INT_MAX) return -1;
+    *out_id = (int)v;
+    return 0;
+}
+
+static int parse_const_spans(StressModel* model, const char** p, int line_no,
+                             ConstSpan** spans, int* num_spans, int* max_spans,
+                             int* out_count) {
+    *out_count = 0;
     char tok[64];
-    while (next_token(&p, tok, sizeof(tok))) {
-        if (ci_eq(tok, "E")) {
-            char val_tok[64];
-            if (next_token(&p, val_tok, sizeof(val_tok))) {
-                char* ep = NULL;
-                double v = strtod(val_tok, &ep);
-                if (ep != val_tok && *ep == '\0') { *E = v; *has_E = 1; }
+    while (peek_const_token(*p, tok, sizeof(tok))) {
+        char dummy = '\0';
+        if (is_const_kind(tok, &dummy)) break;
+        next_const_token(p, tok, sizeof(tok));
+        int s_id = 0, e_id = 0;
+        if (parse_id_token(tok, &s_id) != 0) {
+            set_error(model, STRESS_ERR_SYNTAX,
+                      "Invalid member ID '%s' in CONSTANTS on line %d", tok, line_no);
+            return -1;
+        }
+        e_id = s_id;
+        if (peek_const_token(*p, tok, sizeof(tok)) && ci_eq(tok, "THRU")) {
+            next_const_token(p, tok, sizeof(tok));
+            if (!next_const_token(p, tok, sizeof(tok))) {
+                set_error(model, STRESS_ERR_SYNTAX,
+                          "Missing end ID after THRU in CONSTANTS on line %d", line_no);
+                return -1;
             }
-        } else if (ci_eq(tok, "G")) {
-            char val_tok[64];
-            if (next_token(&p, val_tok, sizeof(val_tok))) {
-                char* ep = NULL;
-                double v = strtod(val_tok, &ep);
-                if (ep != val_tok && *ep == '\0') { *G = v; *has_G = 1; }
-            }
-        } else if (ci_prefix4(tok, "POIS")) {
-            char val_tok[64];
-            if (next_token(&p, val_tok, sizeof(val_tok))) {
-                char* ep = NULL;
-                double v = strtod(val_tok, &ep);
-                if (ep != val_tok && *ep == '\0') { *nu = v; *has_nu = 1; }
+            if (parse_id_token(tok, &e_id) != 0 || s_id > e_id) {
+                set_error(model, STRESS_ERR_SYNTAX,
+                          "Invalid THRU range in CONSTANTS on line %d", line_no);
+                return -1;
             }
         }
+        if (ensure_capacity((void**)spans, max_spans, *num_spans, sizeof(ConstSpan)) != 0) {
+            set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating constant spans");
+            return -1;
+        }
+        (*spans)[(*num_spans)++] = (ConstSpan){.start = s_id, .end = e_id};
+        (*out_count)++;
+    }
+    return 0;
+}
+
+static int parse_constants_line(StressModel* model, const char* p, int line_no,
+                                ConstRule** rules, int* num_rules, int* max_rules,
+                                ConstSpan** spans, int* num_spans, int* max_spans) {
+    char tok[64];
+    while (next_const_token(&p, tok, sizeof(tok))) {
+        char kind = '\0';
+        if (!is_const_kind(tok, &kind)) {
+            set_error(model, STRESS_ERR_SYNTAX,
+                      "Unexpected token '%s' in CONSTANTS on line %d", tok, line_no);
+            return -1;
+        }
+        char val_tok[64];
+        if (!next_const_token(&p, val_tok, sizeof(val_tok))) {
+            set_error(model, STRESS_ERR_SYNTAX,
+                      "Missing value for constant '%s' on line %d", tok, line_no);
+            return -1;
+        }
+        char* ep = NULL;
+        double val = strtod(val_tok, &ep);
+        if (ep == val_tok || *ep != '\0' || !isfinite(val)) {
+            set_error(model, STRESS_ERR_SYNTAX,
+                      "Invalid numeric value '%s' in CONSTANTS on line %d", val_tok, line_no);
+            return -1;
+        }
+        if (kind == 'P' && (1.0 + val <= 1e-12)) {
+            set_error(model, STRESS_ERR_MATERIAL, "Invalid Poisson ratio %g", val);
+            return -1;
+        }
+
+        ConstRule cr = {.kind = kind, .val = val, .is_all = 0,
+                        .span_offset = *num_spans, .span_count = 0};
+        char next[64];
+        char dummy = '\0';
+        if (!peek_const_token(p, next, sizeof(next)) || is_const_kind(next, &dummy)) {
+            cr.is_all = 1;
+        } else if (ci_eq(next, "ALL")) {
+            next_const_token(&p, next, sizeof(next));
+            cr.is_all = 1;
+            if (peek_const_token(p, next, sizeof(next)) &&
+                (ci_eq(next, "BUT") || ci_prefix4(next, "EXCE"))) {
+                next_const_token(&p, next, sizeof(next));
+                if (parse_const_spans(model, &p, line_no, spans, num_spans, max_spans,
+                                      &cr.span_count) != 0) {
+                    return -1;
+                }
+                if (cr.span_count == 0) {
+                    set_error(model, STRESS_ERR_SYNTAX,
+                              "Missing member IDs after ALL BUT in CONSTANTS on line %d", line_no);
+                    return -1;
+                }
+            }
+        } else {
+            if (parse_const_spans(model, &p, line_no, spans, num_spans, max_spans,
+                                  &cr.span_count) != 0) {
+                return -1;
+            }
+            if (cr.span_count == 0) {
+                set_error(model, STRESS_ERR_SYNTAX,
+                          "Missing member IDs in CONSTANTS on line %d", line_no);
+                return -1;
+            }
+        }
+
+        if (ensure_capacity((void**)rules, max_rules, *num_rules, sizeof(ConstRule)) != 0) {
+            set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating constant rules");
+            return -1;
+        }
+        (*rules)[(*num_rules)++] = cr;
+    }
+    return 0;
+}
+
+static void apply_mat_rule(MemMatAcc* acc, char kind, double val) {
+    if (kind == 'E') {
+        acc->E = val;
+        acc->has_E = 1;
+    } else if (kind == 'G') {
+        acc->G = val;
+        acc->has_G_exp = 1;
+    } else if (kind == 'P') {
+        acc->nu = val;
+        acc->has_G_exp = 0;
     }
 }
 
@@ -348,10 +504,12 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     char* line = NULL;
     size_t line_cap = 0;
     char section[64] = "";
-    int has_E = 0, has_G = 0, has_nu = 0;
-    double nu = 0.2;
     int line_no = 0;
 
+    ConstRule* const_rules = NULL;
+    int num_const_rules = 0, max_const_rules = 0;
+    ConstSpan* const_spans = NULL;
+    int num_const_spans = 0, max_const_spans = 0;
     PropRule* prop_rules = NULL;
     int num_prop_rules = 0, max_prop_rules = 0;
     ReleaseRule* rele_rules = NULL;
@@ -386,8 +544,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         }
         if (ci_prefix4(t1, "CONS")) {
             snprintf(section, sizeof(section), "CONST");
-            parse_constants_tokens(after_t1, &model->E, &model->G, &nu,
-                                   &has_E, &has_G, &has_nu);
+            char chk[64];
+            if (peek_const_token(after_t1, chk, sizeof(chk))) {
+                if (parse_constants_line(model, after_t1, line_no,
+                                         &const_rules, &num_const_rules, &max_const_rules,
+                                         &const_spans, &num_const_spans, &max_const_spans) != 0) {
+                    rc = -1; break;
+                }
+            }
             continue;
         }
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "COOR")) { snprintf(section, sizeof(section), "COOR"); continue; }
@@ -403,8 +567,16 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         }
 
         if (strcmp(section, "CONST") == 0) {
-            parse_constants_tokens(line, &model->E, &model->G, &nu,
-                                   &has_E, &has_G, &has_nu);
+            char dummy_kind = '\0';
+            if (is_const_kind(t1, &dummy_kind)) {
+                if (parse_constants_line(model, line, line_no,
+                                         &const_rules, &num_const_rules, &max_const_rules,
+                                         &const_spans, &num_const_spans, &max_const_spans) != 0) {
+                    rc = -1; break;
+                }
+                continue;
+            }
+            section[0] = '\0';
             continue;
         }
 
@@ -675,17 +847,77 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     }
 
     if (rc == 0) {
-        if (has_nu && (!isfinite(nu) || 1.0 + nu <= 1e-12)) {
-            set_error(model, STRESS_ERR_MATERIAL, "Invalid Poisson ratio %g", nu);
-            rc = -1;
-        } else if (!has_G && has_E) {
-            if (1.0 + nu <= 1e-12) {
-                set_error(model, STRESS_ERR_MATERIAL, "Invalid Poisson ratio %g", nu);
+        MemMatAcc def_acc = {.has_E = 0, .has_G_exp = 0, .E = 0.0, .G = 0.0, .nu = 0.2};
+        MemMatAcc* mem_acc = NULL;
+        if (model->num_members > 0) {
+            mem_acc = calloc((size_t)model->num_members, sizeof(MemMatAcc));
+            if (!mem_acc) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating material properties");
                 rc = -1;
             } else {
-                model->G = model->E / (2.0 * (1.0 + nu));
+                for (int i = 0; i < model->num_members; i++) {
+                    mem_acc[i].nu = 0.2;
+                }
             }
         }
+        if (rc == 0) {
+            for (int r = 0; r < num_const_rules; r++) {
+                ConstRule cr = const_rules[r];
+                if (cr.is_all && cr.span_count == 0) {
+                    apply_mat_rule(&def_acc, cr.kind, cr.val);
+                    for (int i = 0; i < model->num_members; i++) {
+                        apply_mat_rule(&mem_acc[i], cr.kind, cr.val);
+                    }
+                } else {
+                    for (int i = 0; i < model->num_members; i++) {
+                        int m_id = model->members[i].id;
+                        int in_span = 0;
+                        for (int s = 0; s < cr.span_count; s++) {
+                            ConstSpan sp = const_spans[cr.span_offset + s];
+                            if (m_id >= sp.start && m_id <= sp.end) {
+                                in_span = 1;
+                                break;
+                            }
+                        }
+                        if (cr.is_all ? !in_span : in_span) {
+                            apply_mat_rule(&mem_acc[i], cr.kind, cr.val);
+                        }
+                    }
+                }
+            }
+            if (def_acc.has_E) {
+                model->E = def_acc.E;
+                model->has_E = 1;
+            }
+            if (def_acc.has_G_exp) {
+                model->G = def_acc.G;
+                model->has_G = 1;
+            } else if (def_acc.has_E) {
+                model->G = def_acc.E / (2.0 * (1.0 + def_acc.nu));
+                model->has_G = 1;
+            }
+            for (int i = 0; i < model->num_members; i++) {
+                Member* m = &model->members[i];
+                if (mem_acc[i].has_E) {
+                    m->E = mem_acc[i].E;
+                    m->has_E = 1;
+                }
+                if (mem_acc[i].has_G_exp) {
+                    m->G = mem_acc[i].G;
+                    m->has_G = 1;
+                } else if (mem_acc[i].has_E) {
+                    m->G = mem_acc[i].E / (2.0 * (1.0 + mem_acc[i].nu));
+                    m->has_G = 1;
+                }
+            }
+            if (!model->has_E && model->num_members > 0 && model->members[0].has_E) {
+                model->E = model->members[0].E;
+                if (!model->has_G && model->members[0].has_G) {
+                    model->G = model->members[0].G;
+                }
+            }
+        }
+        free(mem_acc);
     }
 
     if (rc == 0) {
@@ -751,6 +983,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         }
     }
 
+    free(const_rules);
+    free(const_spans);
     free(prop_rules);
     free(rele_rules);
     free(mload_rules);
@@ -881,14 +1115,41 @@ static int solve_banded_spd(double* B, double* F, size_t n, size_t bw, double* U
     return 0;
 }
 
-static void timoshenko_shape_funcs(double L, double phi, double xi, double n[4]) {
-    double xi2 = xi * xi;
-    double xi3 = xi2 * xi;
-    double denom = 1.0 + phi;
-    n[0] = ((1.0 - 3.0 * xi2 + 2.0 * xi3) + phi * (1.0 - xi)) / denom;
-    n[1] = -L * ((xi - 2.0 * xi2 + xi3) + 0.5 * phi * (xi - xi2)) / denom;
-    n[2] = ((3.0 * xi2 - 2.0 * xi3) + phi * xi) / denom;
-    n[3] = -L * ((-xi2 + xi3) - 0.5 * phi * (xi - xi2)) / denom;
+static void build_member_rotation_3d(double dx, double dy, double dz, double L,
+                                     double beta_rad, double R[3][3]) {
+    double cx = dx / L;
+    double cy = dy / L;
+    double cz = dz / L;
+    double cxz = hypot(cx, cz);
+    double cb = cos(beta_rad);
+    double sb = sin(beta_rad);
+
+    if (cxz <= 1e-12) {
+        double sy = (cy >= 0.0) ? 1.0 : -1.0;
+        R[0][0] = 0.0;      R[0][1] = sy;  R[0][2] = 0.0;
+        R[1][0] = -sy * cb; R[1][1] = 0.0; R[1][2] = sb;
+        R[2][0] = sy * sb;  R[2][1] = 0.0; R[2][2] = cb;
+    } else {
+        R[0][0] = cx;
+        R[0][1] = cy;
+        R[0][2] = cz;
+
+        R[1][0] = (-cx * cy * cb - cz * sb) / cxz;
+        R[1][1] = cxz * cb;
+        R[1][2] = (-cy * cz * cb + cx * sb) / cxz;
+
+        R[2][0] = (cx * cy * sb - cz * cb) / cxz;
+        R[2][1] = -cxz * sb;
+        R[2][2] = (cy * cz * sb + cx * cb) / cxz;
+    }
+}
+
+static void build_grid_xy_transform(double dx, double dy, double L, double Tn[3][3]) {
+    double R[3][3];
+    build_member_rotation_3d(dx, dy, 0.0, L, 0.0, R);
+    Tn[0][0] = R[2][2]; Tn[0][1] = 0.0;     Tn[0][2] = 0.0;
+    Tn[1][0] = 0.0;     Tn[1][1] = R[0][0]; Tn[1][2] = R[0][1];
+    Tn[2][0] = 0.0;     Tn[2][1] = R[1][0]; Tn[2][2] = R[1][1];
 }
 
 static void build_member_local_stiffness(double E, double G, double az, double iy,
@@ -921,69 +1182,73 @@ static void build_member_local_stiffness(double E, double G, double az, double i
     kl[4][1] = -kt; kl[4][4] = kt;
 }
 
-static void compute_distributed_fef(double L, double phi, double wa, double wb,
-                                    double a, double b, double fef_l[6]) {
-    static const double gp[3] = {-0.77459666924148337704, 0.0, 0.77459666924148337704};
-    static const double gw[3] = {5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0};
-    for (int i = 0; i < 6; i++) fef_l[i] = 0.0;
-
-    double mid = 0.5 * (a + b);
-    double half = 0.5 * (b - a);
-    double span = b - a;
-    for (int k = 0; k < 3; k++) {
-        double x = mid + half * gp[k];
-        double xi = x / L;
-        double q = wa + (wb - wa) * ((x - a) / span);
-        double w_int = half * gw[k] * q;
-        double n[4];
-        timoshenko_shape_funcs(L, phi, xi, n);
-
-        fef_l[0] += w_int * n[0];
-        fef_l[2] += w_int * n[1];
-        fef_l[3] += w_int * n[2];
-        fef_l[5] += w_int * n[3];
-    }
+static void cantilever_v1_m1(double a, double b, double L, double* V1, double* M1) {
+    double L2 = L * L;
+    double L3 = L2 * L;
+    *V1 = -12.0 * (0.5 * a * L - b) / L3;
+    *M1 = (2.0 * a * L - 6.0 * b) / L2;
 }
 
-static int compute_member_load_fef(const MemberLoad* ml, double L, double phi,
-                                   double fef_l[6]) {
+static int compute_member_load_fef(const MemberLoad* ml, double L, double fef_l[6]) {
     for (int i = 0; i < 6; i++) fef_l[i] = 0.0;
     if (ml->axis != 'Z') return -1;
-    if (ml->type == 'U') {
-        double w = ml->vals[0];
-        double a = 0.0, b = L;
-        if (ml->num_vals >= 3 && !(ml->vals[1] == 0.0 && ml->vals[2] == 0.0)) {
-            a = ml->vals[1];
-            b = ml->vals[2];
+    if (ml->type == 'U' || ml->type == 'L') {
+        double wa = 0.0, wb = 0.0, la = 0.0, lb = L;
+        if (ml->type == 'U') {
+            wa = ml->vals[0];
+            wb = wa;
+            if (ml->num_vals >= 3 && !(ml->vals[1] == 0.0 && ml->vals[2] == 0.0)) {
+                la = ml->vals[1];
+                lb = ml->vals[2];
+            }
+        } else {
+            wa = ml->vals[0];
+            wb = ml->vals[1];
+            if (ml->num_vals >= 4 && !(ml->vals[2] == 0.0 && ml->vals[3] == 0.0)) {
+                la = ml->vals[2];
+                lb = ml->vals[3];
+            }
         }
-        if (!isfinite(w) || !isfinite(a) || !isfinite(b) || a < 0.0 || b > L || a >= b) {
+        if (!isfinite(wa) || !isfinite(wb) || !isfinite(la) || !isfinite(lb) ||
+            la < 0.0 || lb > L || la >= lb) {
             return -1;
         }
-        compute_distributed_fef(L, phi, w, w, a, b, fef_l);
-    } else if (ml->type == 'L') {
-        double wa = ml->vals[0], wb = ml->vals[1];
-        double a = 0.0, b = L;
-        if (ml->num_vals >= 4 && !(ml->vals[2] == 0.0 && ml->vals[3] == 0.0)) {
-            a = ml->vals[2];
-            b = ml->vals[3];
-        }
-        if (!isfinite(wa) || !isfinite(wb) || !isfinite(a) || !isfinite(b) ||
-            a < 0.0 || b > L || a >= b) {
-            return -1;
-        }
-        compute_distributed_fef(L, phi, wa, wb, a, b, fef_l);
+        double c = lb - la;
+        double d2 = L - lb;
+        double s0 = 0.5 * (wa + wb);
+        double s1 = (2.0 * wa + wb) / 6.0;
+        double s2 = (3.0 * wa + wb) / 12.0;
+        double s3 = (4.0 * wa + wb) / 20.0;
+        double F_tot = c * s0;
+        double M_load_2 = c * (d2 * s0 + c * s1);
+        double a = 0.5 * c * (d2 * d2 * s0 + 2.0 * d2 * c * s1 + c * c * s2);
+        double b = (c / 6.0) * (d2 * d2 * d2 * s0 + 3.0 * d2 * d2 * c * s1 +
+                                3.0 * d2 * c * c * s2 + c * c * c * s3);
+        double V1 = 0.0, M1 = 0.0;
+        cantilever_v1_m1(a, b, L, &V1, &M1);
+        double V2 = -F_tot - V1;
+        double M2 = -M_load_2 - V1 * L - M1;
+        fef_l[0] = V1;
+        fef_l[2] = M1;
+        fef_l[3] = V2;
+        fef_l[5] = M2;
     } else if (ml->type == 'C') {
-        double p = ml->vals[0];
-        double a = (ml->num_vals == 1) ? (L / 2.0) : ml->vals[1];
-        if (!isfinite(p) || !isfinite(a) || a < 0.0 || a > L) {
+        double P = ml->vals[0];
+        double x1 = (ml->num_vals == 1) ? (0.5 * L) : ml->vals[1];
+        if (!isfinite(P) || !isfinite(x1) || x1 < 0.0 || x1 > L) {
             return -1;
         }
-        double n_shape[4];
-        timoshenko_shape_funcs(L, phi, a / L, n_shape);
-        fef_l[0] = p * n_shape[0];
-        fef_l[2] = p * n_shape[1];
-        fef_l[3] = p * n_shape[2];
-        fef_l[5] = p * n_shape[3];
+        double d = L - x1;
+        double a = 0.5 * P * d * d;
+        double b = (P * d * d * d) / 6.0;
+        double V1 = 0.0, M1 = 0.0;
+        cantilever_v1_m1(a, b, L, &V1, &M1);
+        double V2 = -P - V1;
+        double M2 = -P * d - V1 * L - M1;
+        fef_l[0] = V1;
+        fef_l[2] = M1;
+        fef_l[3] = V2;
+        fef_l[5] = M2;
     } else {
         return -1;
     }
@@ -1016,10 +1281,26 @@ int stress_solve(StressModel* model) {
         set_error(model, STRESS_ERR_UNSUPPORTED_TYPE, "Unsupported model type '%s'", model->type);
         return -1;
     }
-    if (!isfinite(model->E) || model->E <= 0.0 || !isfinite(model->G) || model->G < 0.0) {
-        set_error(model, STRESS_ERR_MATERIAL, "Invalid material constants E=%g, G=%g",
-                  model->E, model->G);
-        return -1;
+    if (model->num_members == 0) {
+        if (!model->has_E || !isfinite(model->E) || model->E <= 0.0 ||
+            !isfinite(model->G) || model->G < 0.0) {
+            set_error(model, STRESS_ERR_MATERIAL, "Invalid material constants E=%g, G=%g",
+                      model->E, model->G);
+            return -1;
+        }
+    } else {
+        for (int i = 0; i < model->num_members; i++) {
+            const Member* m = &model->members[i];
+            int ok_E = m->has_E || model->has_E;
+            double mE = m->E;
+            double mG = m->G;
+            if (!ok_E || !isfinite(mE) || mE <= 0.0 || !isfinite(mG) || mG < 0.0) {
+                set_error(model, STRESS_ERR_MATERIAL,
+                          "Invalid material constants E=%g, G=%g for member %d",
+                          mE, mG, m->id);
+                return -1;
+            }
+        }
     }
 
     int n = model->num_joints;
@@ -1073,7 +1354,7 @@ int stress_solve(StressModel* model) {
         double L = sqrt(dx * dx + dy * dy);
         if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
             !isfinite(L) || L <= 1e-12 || !isfinite(m.az) || m.az < 0.0 ||
-            (m.az > 0.0 && model->G <= 0.0) || !isfinite(m.iy) || m.iy < 0.0 ||
+            (m.az > 0.0 && m.G <= 0.0) || !isfinite(m.iy) || m.iy < 0.0 ||
             !isfinite(m.ix) || m.ix < 0.0) {
             set_error(model, STRESS_ERR_GEOMETRY,
                       "Invalid geometry or properties for member %d", m.id);
@@ -1122,14 +1403,13 @@ int stress_solve(StressModel* model) {
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
         double L = sqrt(dx * dx + dy * dy);
-        double c = dx / L;
-        double s = dy / L;
 
         double kl[6][6];
-        build_member_local_stiffness(model->E, model->G, m.az, m.iy, m.ix, L, kl);
+        build_member_local_stiffness(m.E, m.G, m.az, m.iy, m.ix, L, kl);
 
         double T[6][6] = {0};
-        double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
+        double Tn[3][3];
+        build_grid_xy_transform(dx, dy, L, Tn);
         for (int r = 0; r < 3; r++) {
             for (int col = 0; col < 3; col++) {
                 T[r][col] = Tn[r][col];
@@ -1208,21 +1488,19 @@ int stress_solve(StressModel* model) {
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
         double L = sqrt(dx * dx + dy * dy);
-        double c = dx / L;
-        double s = dy / L;
-        double phi = (m->az > 0.0) ? (12.0 * model->E * m->iy / (model->G * m->az * L * L)) : 0.0;
         double fef_l[6];
-        if (compute_member_load_fef(&ml, L, phi, fef_l) != 0) {
+        if (compute_member_load_fef(&ml, L, fef_l) != 0) {
             set_error(model, STRESS_ERR_LOAD,
                       "Invalid member load parameters on member %d", ml.mid);
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
-        double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
+        double Tn[3][3];
+        build_grid_xy_transform(dx, dy, L, Tn);
         for (int k = 0; k < 3; k++) {
             for (int d = 0; d < 3; d++) {
-                F[(size_t)idx1 * 3 + (size_t)d] += Tn[k][d] * fef_l[k];
-                F[(size_t)idx2 * 3 + (size_t)d] += Tn[k][d] * fef_l[k + 3];
+                F[(size_t)idx1 * 3 + (size_t)d] -= Tn[k][d] * fef_l[k];
+                F[(size_t)idx2 * 3 + (size_t)d] -= Tn[k][d] * fef_l[k + 3];
             }
         }
     }
@@ -1282,14 +1560,12 @@ int stress_solve(StressModel* model) {
             double dx = j2->x - j1->x;
             double dy = j2->y - j1->y;
             double L = sqrt(dx * dx + dy * dy);
-            double c = dx / L;
-            double s = dy / L;
-            double phi = (m.az > 0.0) ? (12.0 * model->E * m.iy / (model->G * m.az * L * L)) : 0.0;
 
             double kl[6][6];
-            build_member_local_stiffness(model->E, model->G, m.az, m.iy, m.ix, L, kl);
+            build_member_local_stiffness(m.E, m.G, m.az, m.iy, m.ix, L, kl);
 
-            double Tn[3][3] = {{1,0,0},{0,c,s},{0,-s,c}};
+            double Tn[3][3];
+            build_grid_xy_transform(dx, dy, L, Tn);
             double u_g[6] = {
                 model->displacements[(size_t)idx1 * 3],
                 model->displacements[(size_t)idx1 * 3 + 1],
@@ -1314,8 +1590,8 @@ int stress_solve(StressModel* model) {
             for (int j = 0; j < model->num_member_loads; j++) {
                 if (model->member_loads[j].mid == m.id) {
                     double fef_l[6];
-                    if (compute_member_load_fef(&model->member_loads[j], L, phi, fef_l) == 0) {
-                        for (int k = 0; k < 6; k++) f_l[k] -= fef_l[k];
+                    if (compute_member_load_fef(&model->member_loads[j], L, fef_l) == 0) {
+                        for (int k = 0; k < 6; k++) f_l[k] += fef_l[k];
                     }
                 }
             }
@@ -1365,6 +1641,8 @@ int stress_member_get_j2_id(const Member* member) { return member ? member->j2_i
 double stress_member_get_az(const Member* member) { return member ? member->az : 0.0; }
 double stress_member_get_iy(const Member* member) { return member ? member->iy : 0.0; }
 double stress_member_get_ix(const Member* member) { return member ? member->ix : 0.0; }
+double stress_member_get_E(const Member* member) { return member ? member->E : 0.0; }
+double stress_member_get_G(const Member* member) { return member ? member->G : 0.0; }
 
 /* JointLoad getters */
 int stress_joint_load_get_jid(const JointLoad* load) { return load ? load->jid : 0; }
@@ -1486,8 +1764,11 @@ static Joint make_joint(int id, double x, double y, int is_support, const char* 
     return j;
 }
 
-static Member make_member(int id, int j1_id, int j2_id, double az, double iy, double ix) {
-    return (Member){.id = id, .j1_id = j1_id, .j2_id = j2_id, .az = az, .iy = iy, .ix = ix};
+static Member make_member(int id, int j1_id, int j2_id, double az, double iy, double ix,
+                          double E, double G) {
+    return (Member){.id = id, .j1_id = j1_id, .j2_id = j2_id,
+                    .az = az, .iy = iy, .ix = ix,
+                    .has_E = 0, .has_G = 0, .E = E, .G = G};
 }
 
 static JointLoad make_joint_load(int jid, char axis, double magnitude) {
@@ -1516,6 +1797,11 @@ int stress_model_set_E(StressModel* model, double E) {
         return -1;
     }
     model->E = E;
+    model->has_E = 1;
+    for (int i = 0; i < model->num_members; i++) {
+        model->members[i].has_E = 0;
+        model->members[i].E = E;
+    }
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -1528,6 +1814,11 @@ int stress_model_set_G(StressModel* model, double G) {
         return -1;
     }
     model->G = G;
+    model->has_G = 1;
+    for (int i = 0; i < model->num_members; i++) {
+        model->members[i].has_G = 0;
+        model->members[i].G = G;
+    }
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -1631,7 +1922,7 @@ int stress_model_insert_member(StressModel* model, int index, int id, int j1_id,
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate member ID %d", id);
         return -1;
     }
-    Member m = make_member(id, j1_id, j2_id, az, iy, ix);
+    Member m = make_member(id, j1_id, j2_id, az, iy, ix, model->E, model->G);
     if (insert_item((void**)&model->members, &model->num_members, &model->max_members,
                     index, &m, sizeof(Member)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting member at index %d", index);
@@ -1657,7 +1948,11 @@ int stress_model_update_member(StressModel* model, int index, int id, int j1_id,
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate member ID %d", id);
         return -1;
     }
-    model->members[index] = make_member(id, j1_id, j2_id, az, iy, ix);
+    Member prev = model->members[index];
+    Member m = make_member(id, j1_id, j2_id, az, iy, ix, prev.E, prev.G);
+    m.has_E = prev.has_E;
+    m.has_G = prev.has_G;
+    model->members[index] = m;
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -1669,6 +1964,38 @@ int stress_model_delete_member(StressModel* model, int index) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
         return -1;
     }
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_member_E(StressModel* model, int index, double E) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    if (!isfinite(E) || E <= 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid Young's modulus E=%g", E);
+        return -1;
+    }
+    model->members[index].E = E;
+    model->members[index].has_E = 1;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_member_G(StressModel* model, int index, double G) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    if (!isfinite(G) || G < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid shear modulus G=%g", G);
+        return -1;
+    }
+    model->members[index].G = G;
+    model->members[index].has_G = 1;
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -1803,4 +2130,12 @@ int stress_model_delete_member_load(StressModel* model, int index) {
     clear_error(model);
     invalidate_results(model);
     return 0;
+}
+
+double stress_snap_zero(double value, int n_dec) {
+    if (!isfinite(value)) return value;
+    if (n_dec < 0) return (value == 0.0) ? 0.0 : value;
+    double thresh = 0.5 * pow(10.0, -(double)n_dec);
+    if (fabs(value) <= thresh) return 0.0;
+    return value;
 }

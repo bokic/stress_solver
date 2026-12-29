@@ -595,6 +595,8 @@ static void test_member_loads_edge_cases(void) {
     stress_free(part_u);
 
     // 4. LINEAR triangular load (0 to -6.0 over L=3 cantilever)
+    // DOS §5 Timoshenko K_local + §9.1-9.2 Euler-Bernoulli cantilever FEFs:
+    // w_tip = 11*w*L^4/(120*E*I) + 7*w*L^2/(20*G*Az)
     StressModel* lin = load_from_string(
         "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
         "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 3.0 0.0\n"
@@ -604,7 +606,7 @@ static void test_member_loads_edge_cases(void) {
         "SOLVE\n");
     CHECK(stress_solve(lin) == 0);
     double expected_lin_w = 11.0 * (-6.0) * pow(3.0, 4) / (120.0 * 2.0e7 * 1.0e-3) +
-                            (-6.0) * 9.0 / (3.0 * stress_model_get_G(lin) * 1.0);
+                            7.0 * (-6.0) * 9.0 / (20.0 * stress_model_get_G(lin) * 1.0);
     CHECK(approx(stress_model_get_displacements(lin)[3], expected_lin_w, 1e-9));
     CHECK(approx(stress_model_get_reactions(lin)[0], 9.0, 1e-6));
     CHECK(approx(stress_model_get_reactions(lin)[2], -18.0, 1e-6));
@@ -717,6 +719,7 @@ static void test_timoshenko_shear_area_az(void) {
     stress_free(tim);
 
     // 2. Fixed-fixed Timoshenko beam with off-center concentrated load
+    // DOS §9.1-9.2 cantilever compatibility FEFs are independent of phi
     StressModel* ff = load_from_string(
         "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
         "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0 SUPPORT\n"
@@ -726,10 +729,8 @@ static void test_timoshenko_shear_area_az(void) {
         "MEMBER LOADS\n1 FORCE Z CONCENTRATED -100.0 1.0\nSOLVE\n");
     CHECK(stress_solve(ff) == 0);
     double L = 4.0, a = 1.0, xi = a / L;
-    double phi = 12.0 * E * 1.0e-2 / (G * 0.05 * L * L);
-    double denom = 1.0 + phi;
-    double expected_r1 = 100.0 * ((1.0 - 3.0 * xi * xi + 2.0 * xi * xi * xi) + phi * (1.0 - xi)) / denom;
-    double expected_m1 = 100.0 * (-L * ((xi - 2.0 * xi * xi + xi * xi * xi) + 0.5 * phi * (xi - xi * xi))) / denom;
+    double expected_r1 = 100.0 * (1.0 - 3.0 * xi * xi + 2.0 * xi * xi * xi);
+    double expected_m1 = -100.0 * L * (xi - 2.0 * xi * xi + xi * xi * xi);
     CHECK(approx(stress_model_get_reactions(ff)[0], expected_r1, 1e-6));
     CHECK(approx(stress_model_get_reactions(ff)[2], expected_m1, 1e-6));
     stress_free(ff);
@@ -1046,6 +1047,196 @@ static void test_large_2d_grillage_equilibrium(void) {
     stress_free(m);
 }
 
+static void test_dos_y_up_negative_dx_orientation(void) {
+    // 1. Horizontal cantilever pointing in -X direction: (4,0) -> (0,0)
+    // Under global joint load FORCE Z -10 at free joint 2, global displacements
+    // and reactions are unchanged, while DOS §3.4 local z points in -Z_global
+    // (R[2][2] = -1) and local y flips (R[1][1] = +1), flipping Fz and My signs.
+    StressModel* m = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 4.0 0.0 SUPPORT\n2 0.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE Z -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(m) == 0);
+    double E = stress_model_get_E(m);
+    double G = stress_model_get_G(m);
+    const double* disp = stress_model_get_displacements(m);
+    const double* react = stress_model_get_reactions(m);
+    const double* mf = stress_model_get_member_forces(m);
+
+    double expected_w = -10.0 * 64.0 / (3.0 * E * 1.0e-3) - 10.0 * 4.0 / (G * 1.0);
+    double expected_rot_y = -10.0 * 16.0 / (2.0 * E * 1.0e-3);
+    CHECK(approx(disp[3], expected_w, 1e-9));
+    CHECK(approx(disp[5], expected_rot_y, 1e-9));
+    CHECK(approx(react[0], 10.0, 1e-6));
+    CHECK(approx(react[2], 40.0, 1e-6));
+    CHECK(approx(mf[0], -10.0, 1e-6));
+    CHECK(approx(mf[1], 0.0, 1e-6));
+    CHECK(approx(mf[2], 40.0, 1e-6));
+    CHECK(approx(mf[3], 10.0, 1e-6));
+    CHECK(approx(mf[5], 0.0, 1e-6));
+    stress_free(m);
+
+    // 2. Member load FORCE Z on dx < 0 member acts along local +z (= -Z_global)
+    StressModel* ml = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 4.0 0.0 SUPPORT\n2 0.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+        "MEMBER LOADS\n1 FORCE Z CONCENTRATED 10.0 4.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(ml) == 0);
+    CHECK(approx(stress_model_get_displacements(ml)[3], expected_w, 1e-9));
+    CHECK(approx(stress_model_get_reactions(ml)[0], 10.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(ml)[2], 40.0, 1e-6));
+    stress_free(ml);
+
+    // 3. Inclined member with dx < 0: (4,6) -> (1,2), cx=-0.6, cy=-0.8, L=5
+    StressModel* inc = load_from_string(
+        "TYPE PLANE GRID\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 4.0 6.0 SUPPORT\n2 1.0 2.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 IY 1.0e-3 IX 2.0e-3\n"
+        "JOINT LOADS\n2 FORCE Z -15.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(inc) == 0);
+    CHECK(approx(stress_model_get_reactions(inc)[0], 15.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(inc)[1], -60.0, 1e-6));
+    CHECK(approx(stress_model_get_reactions(inc)[2], 45.0, 1e-6));
+    // Local Fz1 = -15 (since R[2][2] = -1), Mx1 = 0, My1 = +75 (since R[1][0..1] = (-0.8, 0.6))
+    mf = stress_model_get_member_forces(inc);
+    CHECK(approx(mf[0], -15.0, 1e-6));
+    CHECK(approx(mf[1], 0.0, 1e-6));
+    CHECK(approx(mf[2], 75.0, 1e-6));
+    stress_free(inc);
+}
+
+static void test_per_member_constants_and_ranges(void) {
+    // 1. CONSTANTS before MEMB INCI with THRU, single ID, ALL BUT, and POISSON/G overrides
+    StressModel* m = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS\n"
+        "E 1.0e7 1 THRU 2\n"
+        "E 2.0e7 3\n"
+        "POISSON 0.25 ALL BUT 3\n"
+        "G 9.0e6 3\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 2.0 0.0\n"
+        "3 4.0 0.0\n"
+        "4 6.0 0.0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "2 2 3\n"
+        "3 3 4\n"
+        "MEMBER PROPERTIES\n"
+        "1 THRU 3 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT LOADS\n"
+        "4 FORCE Z -10.0\n"
+        "SOLVE\n");
+    const Member* m0 = stress_model_get_member(m, 0);
+    const Member* m1 = stress_model_get_member(m, 1);
+    const Member* m2 = stress_model_get_member(m, 2);
+    CHECK(approx(stress_member_get_E(m0), 1.0e7, 1e-3));
+    CHECK(approx(stress_member_get_G(m0), 1.0e7 / 2.5, 1e-3));
+    CHECK(approx(stress_member_get_E(m1), 1.0e7, 1e-3));
+    CHECK(approx(stress_member_get_G(m1), 1.0e7 / 2.5, 1e-3));
+    CHECK(approx(stress_member_get_E(m2), 2.0e7, 1e-3));
+    CHECK(approx(stress_member_get_G(m2), 9.0e6, 1e-3));
+    CHECK(stress_solve(m) == 0);
+
+    // Exact tip deflection of 3-segment cantilever:
+    // Segment 1 (x=0..2, E1=1e7), Segment 2 (x=2..4, E1=1e7), Segment 3 (x=4..6, E3=2e7)
+    // w_tip = P/(3*I) * ( (6^3 - 4^3)/E1 + (4^3 - 2^3)... wait: int_0^6 (6-x)^2 / (E(x)*I) dx )
+    // int_0^4 (6-x)^2 dx = (6^3 - 2^3)/3 = 208/3; int_4^6 (6-x)^2 dx = 2^3/3 = 8/3.
+    double expected_w4 = -10.0 * ((208.0 / 3.0) / (1.0e7 * 1.0e-3) + (8.0 / 3.0) / (2.0e7 * 1.0e-3));
+    CHECK(approx(stress_model_get_displacements(m)[9], expected_w4, 1e-9));
+
+    // Programmatic per-member override invalidates results and updates stiffness
+    CHECK(stress_model_set_member_E(m, 2, 1.0e7) == 0);
+    CHECK(stress_model_get_displacements(m) == NULL);
+    CHECK(stress_model_set_member_G(m, 2, 4.0e6) == 0);
+    CHECK(approx(stress_member_get_E(stress_model_get_member(m, 2)), 1.0e7, 1e-3));
+    CHECK(approx(stress_member_get_G(stress_model_get_member(m, 2)), 4.0e6, 1e-3));
+    CHECK(stress_solve(m) == 0);
+    double expected_uniform_w4 = -10.0 * 216.0 / (3.0 * 1.0e7 * 1.0e-3);
+    CHECK(approx(stress_model_get_displacements(m)[9], expected_uniform_w4, 1e-9));
+
+    // Invalid per-member mutator arguments
+    CHECK(stress_model_set_member_E(m, -1, 1.0e7) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_INVALID_ARG);
+    CHECK(stress_model_set_member_E(m, 0, -5.0) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_MATERIAL);
+    CHECK(stress_model_set_member_G(m, 0, -1.0) == -1);
+    CHECK(stress_model_get_last_error(m) == STRESS_ERR_MATERIAL);
+    stress_free(m);
+
+    // 2. Uncovered member in range CONSTANTS must fail with STRESS_ERR_MATERIAL
+    StressModel* uncov = load_from_string(
+        "TYPE PLANE GRID\n"
+        "CONSTANTS E 2.0e7 1\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 2.0 0.0\n3 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 IY 1.0e-3 IX 1.0e-3\n"
+        "SOLVE\n");
+    CHECK(stress_solve(uncov) == -1);
+    CHECK(stress_model_get_last_error(uncov) == STRESS_ERR_MATERIAL);
+    stress_free(uncov);
+
+    // 3. Invalid range syntax in CONSTANTS
+    const char* bad_const[] = {
+        "CONSTANTS E 2.0e7 3 THRU 1\n",
+        "CONSTANTS E 2.0e7 1 THRU\n",
+        "CONSTANTS E 2.0e7 ALL BUT\n"
+    };
+    for (size_t i = 0; i < sizeof(bad_const) / sizeof(bad_const[0]); i++) {
+        StressModel* bc = stress_create();
+        CHECK(stress_load_buffer(bc, bad_const[i], strlen(bad_const[i])) == -1);
+        CHECK(stress_model_get_last_error(bc) == STRESS_ERR_SYNTAX);
+        stress_free(bc);
+    }
+}
+
+static void test_report_zero_noise_thresholding(void) {
+    CHECK(stress_snap_zero(0.005, 2) == 0.0);
+    CHECK(stress_snap_zero(-0.005, 2) == 0.0);
+    CHECK(!signbit(stress_snap_zero(-0.005, 2)));
+    CHECK(!signbit(stress_snap_zero(-0.0, 2)));
+    CHECK(!signbit(stress_snap_zero(-0.0, -1)));
+    CHECK(stress_snap_zero(0.0051, 2) == 0.0051);
+    CHECK(stress_snap_zero(-0.0051, 2) == -0.0051);
+    CHECK(stress_snap_zero(-5e-7, 6) == 0.0);
+    CHECK(!signbit(stress_snap_zero(-5e-7, 6)));
+    CHECK(isnan(stress_snap_zero(NAN, 2)));
+    CHECK(isinf(stress_snap_zero(INFINITY, 2)));
+
+#ifdef STRESS_CLI_PATH
+    char dat_path[256], out_path[256], cmd[768];
+    create_unique_temp_dat(dat_path, sizeof(dat_path),
+                           "TYPE PLANE GRID\nCONSTANTS E 2.0e7\n"
+                           "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+                           "MEMB INCI\n1 1 2\n"
+                           "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\n"
+                           "JOINT LOADS\n2 FORCE Z -10.0\nSOLVE\n");
+    create_unique_temp_dat(out_path, sizeof(out_path), "");
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" >\"%s\"",
+             STRESS_CLI_PATH, dat_path, out_path);
+    CHECK(system(cmd) == 0);
+    FILE* f = fopen(out_path, "r");
+    CHECK(f != NULL);
+    char out_buf[4096];
+    size_t nread = fread(out_buf, 1, sizeof(out_buf) - 1, f);
+    out_buf[nread] = '\0';
+    fclose(f);
+    remove(dat_path);
+    remove(out_path);
+    CHECK(strstr(out_buf, "-0.00") == NULL);
+    CHECK(strstr(out_buf, "-0.000000") == NULL);
+#endif
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -1056,6 +1247,9 @@ int main(void) {
     test_member_loads_edge_cases();
     test_timoshenko_shear_area_az();
     test_member_end_forces();
+    test_dos_y_up_negative_dx_orientation();
+    test_per_member_constants_and_ranges();
+    test_report_zero_noise_thresholding();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();

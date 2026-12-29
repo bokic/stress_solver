@@ -97,7 +97,10 @@ static void touch_all_getters(const StressModel* m) {
         (void)stress_member_get_az(mem);
         (void)stress_member_get_iy(mem);
         (void)stress_member_get_ix(mem);
+        (void)stress_member_get_E(mem);
+        (void)stress_member_get_G(mem);
     }
+    (void)stress_snap_zero(-1e-9, 6);
     int njl = stress_model_get_num_joint_loads(m);
     for (int i = 0; i < njl; i++) {
         const JointLoad* jl = stress_model_get_joint_load(m, i);
@@ -167,7 +170,7 @@ static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
     int ops = 0;
     while (br.pos < br.size && ops < 64) {
         ops++;
-        uint8_t op = next_u8(&br) % 16;
+        uint8_t op = next_u8(&br) % 18;
         int rc = 0;
         switch (op) {
             case 0:
@@ -278,6 +281,18 @@ static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
             case 14: {
                 int idx = (int)next_u8(&br) % 16 - 1;
                 rc = stress_model_delete_member_load(m, idx);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 15: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_set_member_E(m, idx, next_scaled_double(&br, 1.0e5));
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 16: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_set_member_G(m, idx, next_scaled_double(&br, 1.0e5));
                 check_mutator_post(m, rc);
                 break;
             }
@@ -408,6 +423,10 @@ int main(int argc, char** argv) {
         "MEMBER PROPERTIES\n1 THRU 2 IY 1e-3 IX 2e-3\n"
         "MEMBER LOADS\n1 FORCE Z LINEAR 0 -5\n2 FORCE Z UNIFORM -2 0.5 2.5\nSOLVE\n",
         "TYPE PLANE FRAME\nSOLVE\n",
+        "TYPE PLANE GRID\nCONSTANTS\nE 2.0e7 1 THRU 1\nE 1.0e7 ALL BUT 1\n"
+        "JOINT COOR\n1 4 0 SUPPORT\n2 0 0\n3 -4 0\nMEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1e-3 IX 1e-3\n"
+        "JOINT LOADS\n3 FORCE Z -5\nSOLVE\n",
         "JOINT COOR\n1 0 0 SUPPORT\n1 1 0\n",
         "MEMBER LOADS\n1 THRU\n",
         "CONSTANTS E 1e308 POISSON -1.0\n",
