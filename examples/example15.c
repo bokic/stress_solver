@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     const char* png_path = NULL;
     if (example_parse_png_arg(argc, argv, "example15.png", &png_path) < 0) return 1;
     const char* dat =
-        "STRUCTURE TWO-STORY 3D STEEL BUILDING\n"
+        "STRUCTURE Example 15: Two-Story 3D Steel Building\n"
         "TYPE SPACE FRAME\n"
         "UNITS FEET KIPS DEGREES\n"
         "CONSTANTS E 4176000.0 POISSON 0.30\n"

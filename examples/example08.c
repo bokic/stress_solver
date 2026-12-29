@@ -41,7 +41,8 @@ int main(int argc, char** argv) {
     StressModel* m = stress_create();
     if (!m) return 1;
 
-    if (stress_model_set_type(m, "PLANE FRAME") != 0 ||
+    if (stress_model_set_title(m, "Example 08: Parametric & AISC Steel Sections") != 0 ||
+        stress_model_set_type(m, "PLANE FRAME") != 0 ||
         stress_model_set_plane(m, "XY") != 0 ||
         stress_model_set_units(m, STRESS_LEN_INCHES, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES) != 0 ||
         stress_model_set_E(m, 29000.0) != 0 ||

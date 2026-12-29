@@ -40,7 +40,8 @@ int main(int argc, char** argv) {
     if (!m) return 1;
 
     /* 1. Enter geometry in FEET */
-    if (stress_model_set_type(m, "PLANE FRAME") != 0 ||
+    if (stress_model_set_title(m, "Example 07: Dimensional Unit Conversions") != 0 ||
+        stress_model_set_type(m, "PLANE FRAME") != 0 ||
         stress_model_set_plane(m, "XY") != 0 ||
         stress_model_set_units(m, STRESS_LEN_FEET, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES) != 0 ||
         stress_model_add_joint(m, 1, 0.0, 0.0, 1, NULL) != 0 ||
