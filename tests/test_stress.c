@@ -684,7 +684,7 @@ static void test_dat_parser_robustness(void) {
 
     // Unsupported TYPE rejected by stress_solve
     StressModel* bad_type = load_from_string(
-        "TYPE PLANE FRAME\nCONSTANTS E 2.0e7\n"
+        "TYPE BOGUS STRUCTURE\nCONSTANTS E 2.0e7\n"
         "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
         "MEMB INCI\n1 1 2\n"
         "MEMBER PROPERTIES\n1 AZ 1.0 IY 1.0e-3 IX 1.0e-3\nSOLVE\n");
@@ -866,7 +866,7 @@ static void test_api_diagnostics_and_buffer_loading(void) {
 
     // 5. Solver error codes
     CHECK(stress_model_set_E(m, 2.0e7) == 0);
-    CHECK(stress_model_set_type(m, "PLANE FRAME") == 0);
+    CHECK(stress_model_set_type(m, "SPACE WOBBLE") == 0);
     CHECK(stress_solve(m) == -1);
     CHECK(stress_model_get_last_error(m) == STRESS_ERR_UNSUPPORTED_TYPE);
 
@@ -1237,6 +1237,275 @@ static void test_report_zero_noise_thresholding(void) {
 #endif
 }
 
+static void test_plane_truss_xy_xz_yz(void) {
+    // 2-bar pin-jointed truss in XY: joint 1 (0,0) & 3 (0,3) pinned; joint 2 (4,0) loaded FY -12
+    // Bar 1: L=4, horizontal; Bar 2: L=5, (4,0)->(0,3). F2 = 12 * 5 / 3 = +20 (tension -> Fx1=-20, Fx2=+20),
+    // F1 = -16 (compression -> Fx1=+16, Fx2=-16). Even with non-zero IZ, truss ignores bending.
+    StressModel* xy = load_from_string(
+        "TYPE PLANE TRUSS XY\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n3 0.0 3.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AX 0.01 IZ 1.0\n"
+        "JOINT LOADS\n2 FORCE Y -12.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(xy) == 0);
+    const double* d6 = stress_model_get_displacements_6(xy);
+    const double* r6 = stress_model_get_reactions_6(xy);
+    const double* mf12 = stress_model_get_member_forces_12(xy);
+    CHECK(approx(d6[6 + 0], -16.0 * 4.0 / (2.0e7 * 0.01), 1e-10));
+    CHECK(approx(r6[0], 16.0, 1e-6));
+    CHECK(approx(r6[1], 0.0, 1e-6));
+    CHECK(approx(r6[12 + 0], -16.0, 1e-6));
+    CHECK(approx(r6[12 + 1], 12.0, 1e-6));
+    CHECK(approx(mf12[0], 16.0, 1e-6));
+    CHECK(approx(mf12[6], -16.0, 1e-6));
+    CHECK(approx(mf12[12 + 0], -20.0, 1e-6));
+    CHECK(approx(mf12[12 + 6], 20.0, 1e-6));
+    CHECK(approx(mf12[12 + 1], 0.0, 1e-8));
+    CHECK(approx(mf12[12 + 5], 0.0, 1e-8));
+    stress_free(xy);
+
+    // Same 2-bar truss in XZ plane with 2D coordinates auto-mapped to (X, Z)
+    StressModel* xz = load_from_string(
+        "TYPE PLANE TRUSS XZ\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n3 0.0 3.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AX 0.01\n"
+        "JOINT LOADS\n2 FORCE Z -12.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(xz) == 0);
+    r6 = stress_model_get_reactions_6(xz);
+    CHECK(approx(r6[0], 16.0, 1e-6));
+    CHECK(approx(r6[12 + 0], -16.0, 1e-6));
+    CHECK(approx(r6[12 + 2], 12.0, 1e-6));
+    stress_free(xz);
+
+    // Same 2-bar truss in YZ plane with 2D coordinates auto-mapped to (Y, Z)
+    StressModel* yz = load_from_string(
+        "TYPE PLANE TRUSS\nPLANE YZ\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n3 0.0 3.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AX 0.01\n"
+        "JOINT LOADS\n2 FORCE Z -12.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(yz) == 0);
+    r6 = stress_model_get_reactions_6(yz);
+    CHECK(approx(r6[1], 16.0, 1e-6));
+    CHECK(approx(r6[12 + 1], -16.0, 1e-6));
+    CHECK(approx(r6[12 + 2], 12.0, 1e-6));
+    stress_free(yz);
+}
+
+static void test_plane_frame_xy_xz_yz(void) {
+    // 1. PLANE FRAME XY cantilever with axial + uniform transverse load
+    StressModel* xy = load_from_string(
+        "TYPE PLANE FRAME\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 AY 0.0 IZ 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE X 20.0\n"
+        "MEMBER LOADS\n1 FORCE Y UNIFORM -3.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(xy) == 0);
+    const double* d6 = stress_model_get_displacements_6(xy);
+    const double* r6 = stress_model_get_reactions_6(xy);
+    double expected_u = 20.0 * 4.0 / (2.0e7 * 0.1);
+    double expected_v = -3.0 * pow(4.0, 4) / (8.0 * 2.0e7 * 1.0e-3);
+    double expected_rz = -3.0 * pow(4.0, 3) / (6.0 * 2.0e7 * 1.0e-3);
+    CHECK(approx(d6[6 + 0], expected_u, 1e-10));
+    CHECK(approx(d6[6 + 1], expected_v, 1e-9));
+    CHECK(approx(d6[6 + 5], expected_rz, 1e-9));
+    CHECK(approx(r6[0], -20.0, 1e-6));
+    CHECK(approx(r6[1], 12.0, 1e-6));
+    CHECK(approx(r6[5], 24.0, 1e-6));
+    stress_free(xy);
+
+    // 2. PLANE FRAME XZ (DOFs uX, uZ, rY) with cantilever along X loaded in -Z
+    StressModel* xz = load_from_string(
+        "TYPE PLANE FRAME XZ\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 IY 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE Z -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(xz) == 0);
+    d6 = stress_model_get_displacements_6(xz);
+    r6 = stress_model_get_reactions_6(xz);
+    CHECK(approx(d6[6 + 2], -10.0 * 64.0 / (3.0 * 2.0e7 * 1.0e-3), 1e-9));
+    CHECK(approx(r6[2], 10.0, 1e-6));
+    CHECK(approx(r6[4], -40.0, 1e-6));
+    stress_free(xz);
+
+    // 3. PLANE FRAME YZ (DOFs uY, uZ, rX) with cantilever along Y loaded in -Z
+    //    For vertical member along +Y (beta=0), local y aligns with -X, so bending in YZ uses IY
+    StressModel* yz = load_from_string(
+        "TYPE PLANE FRAME YZ\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 IY 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE Z -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(yz) == 0);
+    d6 = stress_model_get_displacements_6(yz);
+    r6 = stress_model_get_reactions_6(yz);
+    CHECK(approx(d6[6 + 2], -10.0 * 64.0 / (3.0 * 2.0e7 * 1.0e-3), 1e-9));
+    CHECK(approx(r6[2], 10.0, 1e-6));
+    CHECK(approx(r6[3], 40.0, 1e-6));
+    stress_free(yz);
+}
+
+static void test_plane_grid_xz_and_yz(void) {
+    // PLANE GRID XZ (DOFs uY, rX, rZ): cantilever along X loaded by FORCE Y -10
+    StressModel* xz = load_from_string(
+        "TYPE PLANE GRID XZ\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 IZ 1.0e-3 IX 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE Y -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(xz) == 0);
+    const double* d6 = stress_model_get_displacements_6(xz);
+    const double* r6 = stress_model_get_reactions_6(xz);
+    CHECK(approx(d6[6 + 1], -10.0 * 64.0 / (3.0 * 2.0e7 * 1.0e-3), 1e-9));
+    CHECK(approx(r6[1], 10.0, 1e-6));
+    CHECK(approx(r6[5], 40.0, 1e-6));
+    stress_free(xz);
+
+    // PLANE GRID YZ (DOFs uX, rY, rZ): cantilever along Y loaded by FORCE X -10
+    // For vertical member along +Y (beta=0), local z aligns with +Z, so bending in X uses IZ
+    StressModel* yz = load_from_string(
+        "TYPE PLANE GRID YZ\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 IZ 1.0e-3 IX 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE X -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(yz) == 0);
+    d6 = stress_model_get_displacements_6(yz);
+    r6 = stress_model_get_reactions_6(yz);
+    CHECK(approx(d6[6 + 0], -10.0 * 64.0 / (3.0 * 2.0e7 * 1.0e-3), 1e-9));
+    CHECK(approx(r6[0], 10.0, 1e-6));
+    CHECK(approx(r6[5], -40.0, 1e-6));
+    stress_free(yz);
+}
+
+static void test_space_truss_3d_tripod(void) {
+    // 3D orthogonal tripod meeting at apex joint 4 (3, 4, 5):
+    // Member 1: (0,4,5)->(3,4,5) along +X (L=3)
+    // Member 2: (3,0,5)->(3,4,5) along +Y (L=4)
+    // Member 3: (3,4,0)->(3,4,5) along +Z (L=5)
+    // Load at apex 4: FX=6, FY=-12, FZ=15 -> displacements uX = 6*3/(E*A), uY = -12*4/(E*A), uZ = 15*5/(E*A)
+    StressModel* m = load_from_string(
+        "TYPE SPACE TRUSS\nCONSTANTS E 1.0e7\n"
+        "JOINT COOR\n"
+        "1 0.0 4.0 5.0 SUPPORT\n"
+        "2 3.0 0.0 5.0 SUPPORT\n"
+        "3 3.0 4.0 0.0 SUPPORT\n"
+        "4 3.0 4.0 5.0\n"
+        "MEMB INCI\n"
+        "1 1 4\n2 2 4\n3 3 4\n"
+        "MEMBER PROPERTIES\n1 THRU 3 AX 0.01\n"
+        "JOINT LOADS\n4 FORCE X 6.0\n4 FORCE Y -12.0\n4 FORCE Z 15.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(m) == 0);
+    const double* d6 = stress_model_get_displacements_6(m);
+    const double* r6 = stress_model_get_reactions_6(m);
+    const double* mf12 = stress_model_get_member_forces_12(m);
+    CHECK(approx(d6[18 + 0], 6.0 * 3.0 / (1.0e7 * 0.01), 1e-10));
+    CHECK(approx(d6[18 + 1], -12.0 * 4.0 / (1.0e7 * 0.01), 1e-10));
+    CHECK(approx(d6[18 + 2], 15.0 * 5.0 / (1.0e7 * 0.01), 1e-10));
+    CHECK(approx(r6[0], -6.0, 1e-6));
+    CHECK(approx(r6[6 + 1], 12.0, 1e-6));
+    CHECK(approx(r6[12 + 2], -15.0, 1e-6));
+    CHECK(approx(mf12[0], -6.0, 1e-6));
+    CHECK(approx(mf12[12 + 0], 12.0, 1e-6));
+    CHECK(approx(mf12[24 + 0], -15.0, 1e-6));
+    stress_free(m);
+}
+
+static void test_space_frame_3d_and_beta_roll(void) {
+    // 1. Vertical column (0,0,0)->(0,3,0) + horizontal beam (0,3,0)->(4,3,0)
+    //    with rectangular section IZ = 1e-3, IY = 4e-3. Compare BETA 0 vs BETA 90 on beam.
+    const char* tmpl =
+        "TYPE SPACE FRAME\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 0.0 SUPPORT\n2 0.0 3.0 0.0\n3 4.0 3.0 0.0\n"
+        "MEMB INCI\n1 1 2\n2 2 3 BETA %.1f\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AX 0.1 IX 1.0e-3 IY 4.0e-3 IZ 1.0e-3\n"
+        "JOINT LOADS\n3 FORCE Z -10.0\n"
+        "SOLVE\n";
+    char buf0[512], buf90[512];
+    snprintf(buf0, sizeof(buf0), tmpl, 0.0);
+    snprintf(buf90, sizeof(buf90), tmpl, 90.0);
+
+    StressModel* m0 = load_from_string(buf0);
+    StressModel* m90 = load_from_string(buf90);
+    CHECK(stress_solve(m0) == 0);
+    CHECK(stress_solve(m90) == 0);
+
+    const double* d0 = stress_model_get_displacements_6(m0);
+    const double* d90 = stress_model_get_displacements_6(m90);
+    const double* r0 = stress_model_get_reactions_6(m0);
+    // Support 1 equilibrium: FZ = +10, MX = +30, MY = -40
+    CHECK(approx(r0[2], 10.0, 1e-6));
+    CHECK(approx(r0[3], 30.0, 1e-6));
+    CHECK(approx(r0[4], -40.0, 1e-6));
+
+    // At BETA 0, Z-bending of beam uses IY=4e-3; at BETA 90, Z-bending uses IZ=1e-3 (4x more flexible)
+    double w_diff = fabs(d90[12 + 2]) - fabs(d0[12 + 2]);
+    double expected_diff = 10.0 * 64.0 / (3.0 * 2.0e7) * (1.0 / 1.0e-3 - 1.0 / 4.0e-3);
+    CHECK(approx(w_diff, expected_diff, 1e-9));
+
+    stress_free(m0);
+    stress_free(m90);
+}
+
+static void test_symmetry_and_elastic_support_springs(void) {
+    // 1. SYMMETRY reflection in .DAT + C API stress_model_mirror_joint
+    StressModel* m = load_from_string(
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "SYMMETRY X 5.0\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n"
+        "2 0.0 4.0\n"
+        "3 SYMMETRY 2\n"
+        "4 SYMMETRY X 5.0 1 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n3 3 4\n"
+        "MEMBER PROPERTIES\n1 THRU 3 AX 0.1 IZ 1.0e-3\n"
+        "JOINT LOADS\n2 FORCE Y -10.0\n3 FORCE Y -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_model_get_num_joints(m) == 4);
+    CHECK(approx(stress_joint_get_x(stress_model_get_joint(m, 2)), 10.0, 1e-9));
+    CHECK(approx(stress_joint_get_x(stress_model_get_joint(m, 3)), 10.0, 1e-9));
+    CHECK(stress_solve(m) == 0);
+    const double* r6 = stress_model_get_reactions_6(m);
+    CHECK(approx(r6[1], 10.0, 1e-6));
+    CHECK(approx(r6[18 + 1], 10.0, 1e-6));
+    CHECK(stress_model_mirror_joint(m, 5, 2, 'Y', 0.0) == 0);
+    CHECK(approx(stress_joint_get_y(stress_model_get_joint(m, 4)), -4.0, 1e-9));
+    stress_free(m);
+
+    // 2. Elastic support springs via JOINT SPRINGS and C API
+    StressModel* sp = load_from_string(
+        "TYPE PLANE GRID XY\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 IY 1.0e-3 IX 1.0e-3\n"
+        "JOINT RELEASES\n2 MOMENT X\n2 MOMENT Y\n"
+        "JOINT SPRINGS\n2 FORCE Z 1.0e4\n"
+        "JOINT LOADS\n2 FORCE Z -10.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(sp) == 0);
+    const double* sd6 = stress_model_get_displacements_6(sp);
+    const double* sr6 = stress_model_get_reactions_6(sp);
+    double k_beam = 3.0 * 2.0e7 * 1.0e-3 / 64.0;
+    double k_spring = 1.0e4;
+    double expected_w2 = -10.0 / (k_beam + k_spring);
+    CHECK(approx(sd6[6 + 2], expected_w2, 1e-10));
+    CHECK(approx(sr6[6 + 2], -k_spring * expected_w2, 1e-6));
+    CHECK(approx(sr6[2] + sr6[6 + 2], 10.0, 1e-6));
+    stress_free(sp);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -1250,6 +1519,12 @@ int main(void) {
     test_dos_y_up_negative_dx_orientation();
     test_per_member_constants_and_ranges();
     test_report_zero_noise_thresholding();
+    test_plane_truss_xy_xz_yz();
+    test_plane_frame_xy_xz_yz();
+    test_plane_grid_xz_and_yz();
+    test_space_truss_3d_tripod();
+    test_space_frame_3d_and_beta_roll();
+    test_symmetry_and_elastic_support_springs();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();

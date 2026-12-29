@@ -71,16 +71,22 @@ STRESS_API const char* stress_strerror(StressError err);
 STRESS_API int stress_joint_get_id(const Joint* joint);
 STRESS_API double stress_joint_get_x(const Joint* joint);
 STRESS_API double stress_joint_get_y(const Joint* joint);
+STRESS_API double stress_joint_get_z(const Joint* joint);
 STRESS_API int stress_joint_get_is_support(const Joint* joint);
 STRESS_API const char* stress_joint_get_releases(const Joint* joint);
+STRESS_API const double* stress_joint_get_springs(const Joint* joint);
 
 /* Member getters */
 STRESS_API int stress_member_get_id(const Member* member);
 STRESS_API int stress_member_get_j1_id(const Member* member);
 STRESS_API int stress_member_get_j2_id(const Member* member);
+STRESS_API double stress_member_get_ax(const Member* member);
+STRESS_API double stress_member_get_ay(const Member* member);
 STRESS_API double stress_member_get_az(const Member* member);
-STRESS_API double stress_member_get_iy(const Member* member);
 STRESS_API double stress_member_get_ix(const Member* member);
+STRESS_API double stress_member_get_iy(const Member* member);
+STRESS_API double stress_member_get_iz(const Member* member);
+STRESS_API double stress_member_get_beta(const Member* member);
 STRESS_API double stress_member_get_E(const Member* member);
 STRESS_API double stress_member_get_G(const Member* member);
 
@@ -120,15 +126,20 @@ STRESS_API int stress_model_get_max_member_loads(const StressModel* model);
 STRESS_API double stress_model_get_E(const StressModel* model);
 STRESS_API double stress_model_get_G(const StressModel* model);
 STRESS_API const char* stress_model_get_type(const StressModel* model);
+STRESS_API const char* stress_model_get_plane(const StressModel* model);
 
 STRESS_API const double* stress_model_get_displacements(const StressModel* model);
 STRESS_API const double* stress_model_get_reactions(const StressModel* model);
 STRESS_API const double* stress_model_get_member_forces(const StressModel* model);
+STRESS_API const double* stress_model_get_displacements_6(const StressModel* model);
+STRESS_API const double* stress_model_get_reactions_6(const StressModel* model);
+STRESS_API const double* stress_model_get_member_forces_12(const StressModel* model);
 
 /* StressModel setters & item mutators (return 0 on success, -1 on error) */
 STRESS_API int stress_model_set_E(StressModel* model, double E);
 STRESS_API int stress_model_set_G(StressModel* model, double G);
 STRESS_API int stress_model_set_type(StressModel* model, const char* type);
+STRESS_API int stress_model_set_plane(StressModel* model, const char* plane);
 
 STRESS_API int stress_model_add_joint(StressModel* model, int id, double x, double y,
                                       int is_support, const char* releases);
@@ -136,6 +147,15 @@ STRESS_API int stress_model_insert_joint(StressModel* model, int index, int id, 
                                          int is_support, const char* releases);
 STRESS_API int stress_model_update_joint(StressModel* model, int index, int id, double x, double y,
                                          int is_support, const char* releases);
+STRESS_API int stress_model_add_joint_3d(StressModel* model, int id, double x, double y, double z,
+                                         int is_support, const char* releases);
+STRESS_API int stress_model_insert_joint_3d(StressModel* model, int index, int id, double x, double y,
+                                            double z, int is_support, const char* releases);
+STRESS_API int stress_model_update_joint_3d(StressModel* model, int index, int id, double x, double y,
+                                            double z, int is_support, const char* releases);
+STRESS_API int stress_model_set_joint_springs(StressModel* model, int index, const double springs[6]);
+STRESS_API int stress_model_mirror_joint(StressModel* model, int new_id, int src_id,
+                                         char axis, double plane_coord);
 STRESS_API int stress_model_delete_joint(StressModel* model, int index);
 
 STRESS_API int stress_model_add_member(StressModel* model, int id, int j1_id, int j2_id,
@@ -144,11 +164,23 @@ STRESS_API int stress_model_insert_member(StressModel* model, int index, int id,
                                           double az, double iy, double ix);
 STRESS_API int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id,
                                           double az, double iy, double ix);
+STRESS_API int stress_model_add_member_3d(StressModel* model, int id, int j1_id, int j2_id,
+                                          double ax, double ay, double az,
+                                          double ix, double iy, double iz, double beta_deg);
+STRESS_API int stress_model_insert_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id,
+                                             double ax, double ay, double az,
+                                             double ix, double iy, double iz, double beta_deg);
+STRESS_API int stress_model_update_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id,
+                                             double ax, double ay, double az,
+                                             double ix, double iy, double iz, double beta_deg);
+STRESS_API int stress_model_set_member_beta(StressModel* model, int index, double beta_deg);
 STRESS_API int stress_model_delete_member(StressModel* model, int index);
 STRESS_API int stress_model_set_member_E(StressModel* model, int index, double E);
 STRESS_API int stress_model_set_member_G(StressModel* model, int index, double G);
 
 STRESS_API int stress_model_add_joint_load(StressModel* model, int jid, char axis, double magnitude);
+STRESS_API int stress_model_add_joint_load_ex(StressModel* model, int jid, char type, char axis,
+                                              double magnitude);
 STRESS_API int stress_model_insert_joint_load(StressModel* model, int index, int jid, char axis,
                                               double magnitude);
 STRESS_API int stress_model_update_joint_load(StressModel* model, int index, int jid, char axis,

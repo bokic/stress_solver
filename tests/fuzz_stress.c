@@ -26,43 +26,48 @@ static void verify_solved_invariants(const StressModel* m) {
     const double* disp = stress_model_get_displacements(m);
     const double* react = stress_model_get_reactions(m);
     const double* mf = stress_model_get_member_forces(m);
+    const double* d6 = stress_model_get_displacements_6(m);
+    const double* r6 = stress_model_get_reactions_6(m);
+    const double* mf12 = stress_model_get_member_forces_12(m);
 
-    FUZZ_ASSERT(disp != NULL);
-    FUZZ_ASSERT(react != NULL);
-    if (nm > 0) FUZZ_ASSERT(mf != NULL);
+    FUZZ_ASSERT(disp != NULL && d6 != NULL);
+    FUZZ_ASSERT(react != NULL && r6 != NULL);
+    if (nm > 0) FUZZ_ASSERT(mf != NULL && mf12 != NULL);
 
     for (int i = 0; i < nj * 3; i++) {
         FUZZ_ASSERT(isfinite(disp[i]));
         FUZZ_ASSERT(isfinite(react[i]));
     }
+    for (int i = 0; i < nj * 6; i++) {
+        FUZZ_ASSERT(isfinite(d6[i]));
+        FUZZ_ASSERT(isfinite(r6[i]));
+    }
     for (int i = 0; i < nm * 6; i++) {
         FUZZ_ASSERT(isfinite(mf[i]));
     }
+    for (int i = 0; i < nm * 12; i++) {
+        FUZZ_ASSERT(isfinite(mf12[i]));
+    }
 
     for (int i = 0; i < nj; i++) {
+        FUZZ_ASSERT(disp[i * 3 + 0] == d6[i * 6 + 2]);
+        FUZZ_ASSERT(disp[i * 3 + 1] == d6[i * 6 + 3]);
+        FUZZ_ASSERT(disp[i * 3 + 2] == d6[i * 6 + 4]);
+        FUZZ_ASSERT(react[i * 3 + 0] == r6[i * 6 + 2]);
+        FUZZ_ASSERT(react[i * 3 + 1] == r6[i * 6 + 3]);
+        FUZZ_ASSERT(react[i * 3 + 2] == r6[i * 6 + 4]);
+
         const Joint* j = stress_model_get_joint(m, i);
         FUZZ_ASSERT(j != NULL);
-        if (!stress_joint_get_is_support(j)) {
-            FUZZ_ASSERT(react[i * 3 + 0] == 0.0);
-            FUZZ_ASSERT(react[i * 3 + 1] == 0.0);
-            FUZZ_ASSERT(react[i * 3 + 2] == 0.0);
-        } else {
-            const char* rel = stress_joint_get_releases(j);
-            FUZZ_ASSERT(rel != NULL);
-            if (strstr(rel, "FZ")) {
-                FUZZ_ASSERT(react[i * 3 + 0] == 0.0);
-            } else {
-                FUZZ_ASSERT(disp[i * 3 + 0] == 0.0);
-            }
-            if (strstr(rel, "MX")) {
-                FUZZ_ASSERT(react[i * 3 + 1] == 0.0);
-            } else {
-                FUZZ_ASSERT(disp[i * 3 + 1] == 0.0);
-            }
-            if (strstr(rel, "MY")) {
-                FUZZ_ASSERT(react[i * 3 + 2] == 0.0);
-            } else {
-                FUZZ_ASSERT(disp[i * 3 + 2] == 0.0);
+        const char* rel = stress_joint_get_releases(j);
+        const double* sp = stress_joint_get_springs(j);
+        FUZZ_ASSERT(rel != NULL && sp != NULL);
+        static const char* const tags[6] = {"FX", "FY", "FZ", "MX", "MY", "MZ"};
+        for (int c = 0; c < 6; c++) {
+            if (!stress_joint_get_is_support(j) || strstr(rel, tags[c]) != NULL) {
+                if (sp[c] == 0.0) FUZZ_ASSERT(r6[i * 6 + c] == 0.0);
+            } else if (sp[c] == 0.0) {
+                FUZZ_ASSERT(d6[i * 6 + c] == 0.0);
             }
         }
     }
@@ -72,6 +77,7 @@ static void touch_all_getters(const StressModel* m) {
     (void)stress_model_get_E(m);
     (void)stress_model_get_G(m);
     (void)stress_model_get_type(m);
+    (void)stress_model_get_plane(m);
     (void)stress_model_get_max_joints(m);
     (void)stress_model_get_max_members(m);
     (void)stress_model_get_max_joint_loads(m);
@@ -84,8 +90,10 @@ static void touch_all_getters(const StressModel* m) {
         (void)stress_joint_get_id(j);
         (void)stress_joint_get_x(j);
         (void)stress_joint_get_y(j);
+        (void)stress_joint_get_z(j);
         (void)stress_joint_get_is_support(j);
         (void)stress_joint_get_releases(j);
+        (void)stress_joint_get_springs(j);
     }
     int nm = stress_model_get_num_members(m);
     for (int i = 0; i < nm; i++) {
@@ -94,9 +102,13 @@ static void touch_all_getters(const StressModel* m) {
         (void)stress_member_get_id(mem);
         (void)stress_member_get_j1_id(mem);
         (void)stress_member_get_j2_id(mem);
+        (void)stress_member_get_ax(mem);
+        (void)stress_member_get_ay(mem);
         (void)stress_member_get_az(mem);
-        (void)stress_member_get_iy(mem);
         (void)stress_member_get_ix(mem);
+        (void)stress_member_get_iy(mem);
+        (void)stress_member_get_iz(mem);
+        (void)stress_member_get_beta(mem);
         (void)stress_member_get_E(mem);
         (void)stress_member_get_G(mem);
     }
@@ -170,7 +182,7 @@ static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
     int ops = 0;
     while (br.pos < br.size && ops < 64) {
         ops++;
-        uint8_t op = next_u8(&br) % 18;
+        uint8_t op = next_u8(&br) % 23;
         int rc = 0;
         switch (op) {
             case 0:
@@ -293,6 +305,47 @@ static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
             case 16: {
                 int idx = (int)next_u8(&br) % 16 - 1;
                 rc = stress_model_set_member_G(m, idx, next_scaled_double(&br, 1.0e5));
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 17: {
+                static const char* const planes[] = {"XY", "XZ", "YZ", "BAD"};
+                rc = stress_model_set_plane(m, planes[next_i8_range(&br, 4)]);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 18: {
+                int id = next_i8_range(&br, 12);
+                rc = stress_model_add_joint_3d(m, id,
+                                               next_scaled_double(&br, 0.5),
+                                               next_scaled_double(&br, 0.5),
+                                               next_scaled_double(&br, 0.5),
+                                               (int)(next_u8(&br) & 1U),
+                                               rel_table[next_i8_range(&br, 9)]);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 19: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                double sp[6] = {100.0, 0.0, 100.0, 0.0, 0.0, 0.0};
+                rc = stress_model_set_joint_springs(m, idx, sp);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 20: {
+                int id = next_i8_range(&br, 12);
+                int j1 = next_i8_range(&br, 12);
+                int j2 = next_i8_range(&br, 12);
+                rc = stress_model_add_member_3d(m, id, j1, j2,
+                                                0.1, 0.0, 0.0, 1.0e-3, 1.0e-3, 1.0e-3,
+                                                next_scaled_double(&br, 1.0));
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 21: {
+                rc = stress_model_add_joint_load_ex(m, next_i8_range(&br, 12), 'F',
+                                                  axis_table[next_i8_range(&br, 8)],
+                                                  next_scaled_double(&br, 1.0));
                 check_mutator_post(m, rc);
                 break;
             }
@@ -423,6 +476,11 @@ int main(int argc, char** argv) {
         "MEMBER PROPERTIES\n1 THRU 2 IY 1e-3 IX 2e-3\n"
         "MEMBER LOADS\n1 FORCE Z LINEAR 0 -5\n2 FORCE Z UNIFORM -2 0.5 2.5\nSOLVE\n",
         "TYPE PLANE FRAME\nSOLVE\n",
+        "TYPE SPACE FRAME\nCONSTANTS E 2e7 POISSON 0.25\nSYMMETRY X 5\n"
+        "JOINT COOR\n1 0 0 0 SUPPORT\n2 0 3 0\n3 SYMMETRY 2\n4 SYMMETRY 1 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3 BETA 90\n3 3 4\n"
+        "MEMBER PROPERTIES\n1 THRU 3 AX 0.1 IX 1e-3 IY 2e-3 IZ 1e-3\n"
+        "JOINT SPRINGS\n1 FORCE Y 1000\nJOINT LOADS\n2 FORCE Z -5\nSOLVE\n",
         "TYPE PLANE GRID\nCONSTANTS\nE 2.0e7 1 THRU 1\nE 1.0e7 ALL BUT 1\n"
         "JOINT COOR\n1 4 0 SUPPORT\n2 0 0\n3 -4 0\nMEMB INCI\n1 1 2\n2 2 3\n"
         "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1e-3 IX 1e-3\n"

@@ -12,15 +12,19 @@
 
 struct Joint {
     int id;
-    double x, y;
+    double x, y, z;
     int is_support;
-    char releases[8]; // e.g. "MX", "MY"
+    char releases[16]; // subset of "FXFYFZMXMYMZ"
+    double springs[6]; // [k_uX, k_uY, k_uZ, k_rX, k_rY, k_rZ]
+    int coord_2d;      // internal parser flag: 1 if parsed as 2 positional numbers
 };
 
 struct Member {
     int id;
     int j1_id, j2_id;
-    double az, iy, ix;
+    double ax, ay, az;
+    double ix, iy, iz;
+    double beta;
     int has_E, has_G;
     double E, G;
 };
@@ -60,10 +64,15 @@ struct StressModel {
     double E, G;
     int has_E, has_G;
     char type[32];
+    char plane[8];
 
-    double* displacements; // Array of 3*num_joints
-    double* reactions;     // Array of 3*num_joints
-    double* member_forces; // Array of 6*num_members: [Fz1, Mx1, My1, Fz2, Mx2, My2]
+    double* displacements; // Legacy 3*num_joints (Z, RotX, RotY)
+    double* reactions;     // Legacy 3*num_joints (Fz, Mx, My)
+    double* member_forces; // Legacy 6*num_members: [Fz1, Mx1, My1, Fz2, Mx2, My2]
+
+    double* displacements_6;  // 6*num_joints: [uX, uY, uZ, rX, rY, rZ]
+    double* reactions_6;      // 6*num_joints: [FX, FY, FZ, MX, MY, MZ]
+    double* member_forces_12; // 12*num_members: [Fx1,Fy1,Fz1,Mx1,My1,Mz1, Fx2,Fy2,Fz2,Mx2,My2,Mz2]
 
     StressError last_error;
     char last_error_msg[160];
@@ -78,6 +87,7 @@ int stress_version_int(void) { return STRESS_VERSION_INT; }
 StressModel* stress_create(void) {
     StressModel* model = calloc(1, sizeof(StressModel));
     if (!model) return NULL;
+    snprintf(model->plane, sizeof(model->plane), "XY");
     model->max_joints = 100;
     model->joints = calloc((size_t)model->max_joints, sizeof(Joint));
     model->max_members = 200;
@@ -221,6 +231,12 @@ static void invalidate_results(StressModel* model) {
     model->reactions = NULL;
     free(model->member_forces);
     model->member_forces = NULL;
+    free(model->displacements_6);
+    model->displacements_6 = NULL;
+    free(model->reactions_6);
+    model->reactions_6 = NULL;
+    free(model->member_forces_12);
+    model->member_forces_12 = NULL;
 }
 
 static void reset_model(StressModel* model) {
@@ -235,6 +251,7 @@ static void reset_model(StressModel* model) {
     model->has_E = 0;
     model->has_G = 0;
     model->type[0] = '\0';
+    snprintf(model->plane, sizeof(model->plane), "XY");
 }
 
 typedef struct {
@@ -293,13 +310,19 @@ static int read_line_dyn(LineSource* src, char** buf, size_t* cap) {
 
 typedef struct {
     int start, end;
-    int has_az, has_iy, has_ix;
-    double az, iy, ix;
+    int has_ax, has_ay, has_az;
+    int has_ix, has_iy, has_iz;
+    int has_beta;
+    double ax, ay, az;
+    double ix, iy, iz;
+    double beta;
 } PropRule;
 
 typedef struct {
     int start, end;
-    int fz, mx, my;
+    int rel[6];
+    int has_spring[6];
+    double spring[6];
 } ReleaseRule;
 
 typedef struct {
@@ -307,6 +330,118 @@ typedef struct {
     int has_thru;
     MemberLoad ml;
 } MloadRule;
+
+typedef enum {
+    STYPE_PLANE_TRUSS = 0,
+    STYPE_PLANE_FRAME,
+    STYPE_PLANE_GRID,
+    STYPE_SPACE_TRUSS,
+    STYPE_SPACE_FRAME
+} StructType;
+
+typedef enum {
+    CPLANE_XY = 0,
+    CPLANE_XZ,
+    CPLANE_YZ
+} CoordPlane;
+
+static int parse_plane_str(const char* s, CoordPlane* out_plane, char norm[4]) {
+    if (!s) return -1;
+    if (ci_eq(s, "XY")) {
+        if (out_plane) *out_plane = CPLANE_XY;
+        if (norm) snprintf(norm, 4, "XY");
+        return 0;
+    }
+    if (ci_eq(s, "XZ")) {
+        if (out_plane) *out_plane = CPLANE_XZ;
+        if (norm) snprintf(norm, 4, "XZ");
+        return 0;
+    }
+    if (ci_eq(s, "YZ")) {
+        if (out_plane) *out_plane = CPLANE_YZ;
+        if (norm) snprintf(norm, 4, "YZ");
+        return 0;
+    }
+    return -1;
+}
+
+static int resolve_structure_type(const StressModel* model, StructType* out_type,
+                                  CoordPlane* out_plane, int active_dof[6]) {
+    CoordPlane pl = CPLANE_XY;
+    if (model->plane[0] != '\0') {
+        if (parse_plane_str(model->plane, &pl, NULL) != 0) return -1;
+    }
+
+    StructType st = STYPE_PLANE_GRID;
+    if (model->type[0] != '\0') {
+        const char* p = model->type;
+        char t1[32] = "", t2[32] = "", t3[32] = "", t4[32] = "";
+        if (!next_token(&p, t1, sizeof(t1)) || !next_token(&p, t2, sizeof(t2))) return -1;
+        int has_t3 = next_token(&p, t3, sizeof(t3));
+        if (next_token(&p, t4, sizeof(t4))) return -1;
+
+        if (ci_prefix4(t1, "PLAN")) {
+            if (ci_prefix4(t2, "TRUS")) st = STYPE_PLANE_TRUSS;
+            else if (ci_prefix4(t2, "FRAM")) st = STYPE_PLANE_FRAME;
+            else if (ci_prefix4(t2, "GRID")) st = STYPE_PLANE_GRID;
+            else return -1;
+            if (has_t3 && parse_plane_str(t3, &pl, NULL) != 0) return -1;
+        } else if (ci_prefix4(t1, "SPAC")) {
+            if (has_t3) return -1;
+            if (ci_prefix4(t2, "TRUS")) st = STYPE_SPACE_TRUSS;
+            else if (ci_prefix4(t2, "FRAM")) st = STYPE_SPACE_FRAME;
+            else return -1;
+        } else {
+            return -1;
+        }
+    }
+
+    static const int plane_truss_dofs[3][6] = {
+        {1, 1, 0, 0, 0, 0}, /* XY */
+        {1, 0, 1, 0, 0, 0}, /* XZ */
+        {0, 1, 1, 0, 0, 0}  /* YZ */
+    };
+    static const int plane_frame_dofs[3][6] = {
+        {1, 1, 0, 0, 0, 1}, /* XY */
+        {1, 0, 1, 0, 1, 0}, /* XZ */
+        {0, 1, 1, 1, 0, 0}  /* YZ */
+    };
+    static const int plane_grid_dofs[3][6] = {
+        {0, 0, 1, 1, 1, 0}, /* XY */
+        {0, 1, 0, 1, 0, 1}, /* XZ */
+        {1, 0, 0, 0, 1, 1}  /* YZ */
+    };
+    static const int space_truss_dofs[6] = {1, 1, 1, 0, 0, 0};
+    static const int space_frame_dofs[6] = {1, 1, 1, 1, 1, 1};
+
+    const int* src = NULL;
+    switch (st) {
+        case STYPE_PLANE_TRUSS: src = plane_truss_dofs[pl]; break;
+        case STYPE_PLANE_FRAME: src = plane_frame_dofs[pl]; break;
+        case STYPE_PLANE_GRID:  src = plane_grid_dofs[pl]; break;
+        case STYPE_SPACE_TRUSS: src = space_truss_dofs; break;
+        case STYPE_SPACE_FRAME: src = space_frame_dofs; break;
+    }
+    for (int i = 0; i < 6; i++) active_dof[i] = src[i];
+    if (out_type) *out_type = st;
+    if (out_plane) *out_plane = pl;
+    return 0;
+}
+
+static int dof_index_from_kind_axis(char kind, char axis) {
+    char k = (char)toupper((unsigned char)kind);
+    char a = (char)toupper((unsigned char)axis);
+    if (k == 'F') {
+        if (a == 'X') return 0;
+        if (a == 'Y') return 1;
+        if (a == 'Z') return 2;
+    } else if (k == 'M') {
+        if (a == 'X') return 3;
+        if (a == 'Y') return 4;
+        if (a == 'Z') return 5;
+    }
+    return -1;
+}
 
 typedef struct {
     int start, end;
@@ -497,6 +632,70 @@ static void append_release_tag(char* rel, size_t cap, const char* tag) {
 static int find_joint_index(const StressModel* model, int jid);
 static int find_member_index(const StressModel* model, int mid);
 
+static void remap_2d_joints_to_plane(StressModel* model) {
+    CoordPlane pl = CPLANE_XY;
+    if (model->plane[0] != '\0') parse_plane_str(model->plane, &pl, NULL);
+    for (int i = 0; i < model->num_joints; i++) {
+        Joint* j = &model->joints[i];
+        if (!j->coord_2d) continue;
+        if (pl == CPLANE_XZ) {
+            j->z = j->y;
+            j->y = 0.0;
+        } else if (pl == CPLANE_YZ) {
+            j->z = j->y;
+            j->y = j->x;
+            j->x = 0.0;
+        }
+        j->coord_2d = 0;
+    }
+}
+
+static int mirror_joint_internal(StressModel* model, int new_id, int src_id,
+                                 char axis, double plane_coord,
+                                 int override_support, int support_val) {
+    char ax = (char)toupper((unsigned char)axis);
+    if ((ax != 'X' && ax != 'Y' && ax != 'Z') || !isfinite(plane_coord)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid symmetry plane '%c' or coordinate", axis);
+        return -1;
+    }
+    remap_2d_joints_to_plane(model);
+    int src_idx = find_joint_index(model, src_id);
+    if (src_idx < 0) {
+        set_error(model, STRESS_ERR_MISSING_REF,
+                  "Symmetry references missing source joint %d", src_id);
+        return -1;
+    }
+    if (find_joint_index(model, new_id) >= 0) {
+        set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", new_id);
+        return -1;
+    }
+    Joint dst = model->joints[src_idx];
+    dst.id = new_id;
+    dst.coord_2d = 0;
+    if (override_support) dst.is_support = support_val ? 1 : 0;
+    if (ax == 'X') dst.x = 2.0 * plane_coord - dst.x;
+    else if (ax == 'Y') dst.y = 2.0 * plane_coord - dst.y;
+    else dst.z = 2.0 * plane_coord - dst.z;
+
+    if (ensure_capacity((void**)&model->joints, &model->max_joints,
+                        model->num_joints, sizeof(Joint)) != 0) {
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joints");
+        return -1;
+    }
+    model->joints[model->num_joints++] = dst;
+    return 0;
+}
+
+static int parse_spring_key(const char* tok, int* out_comp) {
+    if (ci_eq(tok, "KX") || ci_eq(tok, "KFX")) { *out_comp = 0; return 1; }
+    if (ci_eq(tok, "KY") || ci_eq(tok, "KFY")) { *out_comp = 1; return 1; }
+    if (ci_eq(tok, "KZ") || ci_eq(tok, "KFZ")) { *out_comp = 2; return 1; }
+    if (ci_eq(tok, "KMX") || ci_eq(tok, "KRX")) { *out_comp = 3; return 1; }
+    if (ci_eq(tok, "KMY") || ci_eq(tok, "KRY")) { *out_comp = 4; return 1; }
+    if (ci_eq(tok, "KMZ") || ci_eq(tok, "KRZ")) { *out_comp = 5; return 1; }
+    return 0;
+}
+
 static int stress_load_internal(StressModel* model, LineSource* src) {
     reset_model(model);
     clear_error(model);
@@ -505,6 +704,9 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     size_t line_cap = 0;
     char section[64] = "";
     int line_no = 0;
+    int has_sym = 0;
+    char sym_axis = 'X';
+    double sym_coord = 0.0;
 
     ConstRule* const_rules = NULL;
     int num_const_rules = 0, max_const_rules = 0;
@@ -533,13 +735,44 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         if (ci_eq(t1, "SOLVE") || ci_prefix4(t1, "FINI")) break;
 
         if (ci_eq(t1, "TYPE")) {
-            char t3[16] = "", t4[16] = "";
-            int n_tok = sscanf(after_t1, "%15s %15s", t3, t4);
-            if (n_tok == 2) {
-                snprintf(model->type, sizeof(model->type), "%s %s", t3, t4);
-            } else if (n_tok == 1) {
-                snprintf(model->type, sizeof(model->type), "%s", t3);
+            const char* tp = after_t1;
+            char t3[32] = "", t4[32] = "", t5[32] = "";
+            int n_tok = 0;
+            if (next_token(&tp, t3, sizeof(t3))) n_tok++;
+            if (n_tok == 1 && next_token(&tp, t4, sizeof(t4))) n_tok++;
+            if (n_tok == 2 && next_token(&tp, t5, sizeof(t5))) {
+                if (ci_prefix4(t5, "PLAN")) {
+                    char t6[32] = "";
+                    if (next_token(&tp, t6, sizeof(t6))) {
+                        snprintf(t5, sizeof(t5), "%s", t6);
+                    }
+                }
+                n_tok++;
             }
+            if (n_tok == 3) {
+                char pl_norm[4];
+                if (parse_plane_str(t5, NULL, pl_norm) == 0) {
+                    snprintf(model->plane, sizeof(model->plane), "%s", pl_norm);
+                    snprintf(model->type, sizeof(model->type), "%.15s %.15s", t3, t4);
+                } else {
+                    snprintf(model->type, sizeof(model->type), "%.10s %.10s %.9s", t3, t4, t5);
+                }
+            } else if (n_tok == 2) {
+                snprintf(model->type, sizeof(model->type), "%.15s %.15s", t3, t4);
+            } else if (n_tok == 1) {
+                snprintf(model->type, sizeof(model->type), "%.31s", t3);
+            }
+            continue;
+        }
+        if (ci_prefix4(t1, "PLAN") || (ci_prefix4(t1, "COOR") && ci_prefix4(t2, "PLAN"))) {
+            const char* pp = ci_prefix4(t1, "PLAN") ? after_t1 : scan;
+            char pl_tok[32] = "", pl_norm[4] = "";
+            if (!next_token(&pp, pl_tok, sizeof(pl_tok)) ||
+                parse_plane_str(pl_tok, NULL, pl_norm) != 0) {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid coordinate plane on line %d", line_no);
+                rc = -1; break;
+            }
+            snprintf(model->plane, sizeof(model->plane), "%s", pl_norm);
             continue;
         }
         if (ci_prefix4(t1, "CONS")) {
@@ -558,11 +791,81 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "INCI")) { snprintf(section, sizeof(section), "INCI"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "PROP")) { snprintf(section, sizeof(section), "PROP"); continue; }
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "RELE")) { snprintf(section, sizeof(section), "RELE"); continue; }
+        if ((ci_prefix4(t1, "JOIN") || ci_prefix4(t1, "SUPP")) && ci_prefix4(t2, "SPRI")) {
+            snprintf(section, sizeof(section), "SPRI"); continue;
+        }
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "LOAD")) { snprintf(section, sizeof(section), "JLOAD"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "LOAD")) { snprintf(section, sizeof(section), "MLOAD"); continue; }
         if (ci_prefix4(t1, "STRU") || ci_prefix4(t1, "LOAD") ||
             ci_prefix4(t1, "TABU") || ci_prefix4(t1, "PRIN")) {
             section[0] = '\0';
+            continue;
+        }
+        if (ci_prefix4(t1, "SYMM")) {
+            const char* sp = after_t1;
+            char ax_tok[32] = "", coord_tok[64] = "";
+            if (!next_token(&sp, ax_tok, sizeof(ax_tok)) || ax_tok[1] != '\0') {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY axis on line %d", line_no);
+                rc = -1; break;
+            }
+            char ax = (char)toupper((unsigned char)ax_tok[0]);
+            if (ax != 'X' && ax != 'Y' && ax != 'Z') {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY axis '%c' on line %d", ax, line_no);
+                rc = -1; break;
+            }
+            if (!next_token(&sp, coord_tok, sizeof(coord_tok))) {
+                set_error(model, STRESS_ERR_SYNTAX, "Missing SYMMETRY coordinate on line %d", line_no);
+                rc = -1; break;
+            }
+            char* ep = NULL;
+            double cval = strtod(coord_tok, &ep);
+            if (ep == coord_tok || *ep != '\0' || !isfinite(cval)) {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY coordinate on line %d", line_no);
+                rc = -1; break;
+            }
+            has_sym = 1;
+            sym_axis = ax;
+            sym_coord = cval;
+
+            char tok[64];
+            if (next_token(&sp, tok, sizeof(tok))) {
+                int src1 = 0, src2 = 0, dst1 = 0;
+                if (parse_id_token(tok, &src1) != 0) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY source ID on line %d", line_no);
+                    rc = -1; break;
+                }
+                src2 = src1;
+                if (!next_token(&sp, tok, sizeof(tok))) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Missing SYMMETRY target ID on line %d", line_no);
+                    rc = -1; break;
+                }
+                if (ci_eq(tok, "THRU")) {
+                    if (!next_token(&sp, tok, sizeof(tok)) || parse_id_token(tok, &src2) != 0 || src1 > src2) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY THRU range on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    if (!next_token(&sp, tok, sizeof(tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Missing SYMMETRY target ID on line %d", line_no);
+                        rc = -1; break;
+                    }
+                }
+                if (ci_eq(tok, "TO")) {
+                    if (!next_token(&sp, tok, sizeof(tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Missing SYMMETRY target ID after TO on line %d", line_no);
+                        rc = -1; break;
+                    }
+                }
+                if (parse_id_token(tok, &dst1) != 0) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY target ID on line %d", line_no);
+                    rc = -1; break;
+                }
+                for (int k = 0; k <= (src2 - src1); k++) {
+                    if (mirror_joint_internal(model, dst1 + k, src1 + k, sym_axis, sym_coord, 0, 0) != 0) {
+                        rc = -1; break;
+                    }
+                }
+                if (rc != 0) break;
+            }
             continue;
         }
 
@@ -584,17 +887,119 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         if (!isdigit((unsigned char)line[0])) continue;
 
         if (strcmp(section, "COOR") == 0) {
+            const char* p = line;
+            char id_tok[64];
+            if (!next_token(&p, id_tok, sizeof(id_tok))) continue;
+            char* ep = NULL;
+            long jid_l = strtol(id_tok, &ep, 10);
+            if (ep == id_tok || *ep != '\0' || jid_l < 0 || jid_l > INT_MAX) continue;
+            int jid = (int)jid_l;
+
+            char tok[64];
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            if (ci_prefix4(tok, "SYMM")) {
+                char ax = sym_axis;
+                double cval = sym_coord;
+                int src_id = 0;
+                char t_next[64];
+                if (!next_token(&p, t_next, sizeof(t_next))) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Incomplete SYMMETRY joint on line %d", line_no);
+                    rc = -1; break;
+                }
+                if (t_next[1] == '\0' && (toupper((unsigned char)t_next[0]) == 'X' ||
+                                          toupper((unsigned char)t_next[0]) == 'Y' ||
+                                          toupper((unsigned char)t_next[0]) == 'Z')) {
+                    ax = (char)toupper((unsigned char)t_next[0]);
+                    char c_tok[64], s_tok[64];
+                    if (!next_token(&p, c_tok, sizeof(c_tok)) || !next_token(&p, s_tok, sizeof(s_tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Incomplete SYMMETRY joint on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    cval = strtod(c_tok, &ep);
+                    if (ep == c_tok || *ep != '\0' || !isfinite(cval) || parse_id_token(s_tok, &src_id) != 0) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY joint on line %d", line_no);
+                        rc = -1; break;
+                    }
+                } else {
+                    if (!has_sym || parse_id_token(t_next, &src_id) != 0) {
+                        set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY joint on line %d", line_no);
+                        rc = -1; break;
+                    }
+                }
+                int override_sup = 0, sup_val = 0;
+                while (next_token(&p, t_next, sizeof(t_next))) {
+                    if (ci_eq(t_next, "S") || ci_prefix4(t_next, "SUPP")) { override_sup = 1; sup_val = 1; }
+                    else if (ci_prefix4(t_next, "FREE")) { override_sup = 1; sup_val = 0; }
+                }
+                if (mirror_joint_internal(model, jid, src_id, ax, cval, override_sup, sup_val) != 0) {
+                    rc = -1; break;
+                }
+                continue;
+            }
+
             Joint j = {0};
-            if (sscanf(line, "%d %lf %lf", &j.id, &j.x, &j.y) >= 3) {
+            j.id = jid;
+            int valid_joint = 0;
+            if (ci_eq(tok, "X") || ci_eq(tok, "Y") || ci_eq(tok, "Z")) {
+                valid_joint = 1;
+                const char* kp = line;
+                next_token(&kp, tok, sizeof(tok)); /* skip id */
+                while (next_token(&kp, tok, sizeof(tok))) {
+                    if (ci_eq(tok, "X") || ci_eq(tok, "Y") || ci_eq(tok, "Z")) {
+                        char vtok[64];
+                        if (!next_token(&kp, vtok, sizeof(vtok))) {
+                            set_error(model, STRESS_ERR_SYNTAX, "Missing coordinate on line %d", line_no);
+                            rc = -1; break;
+                        }
+                        double v = strtod(vtok, &ep);
+                        if (ep == vtok || *ep != '\0' || !isfinite(v)) {
+                            set_error(model, STRESS_ERR_SYNTAX, "Invalid coordinate on line %d", line_no);
+                            rc = -1; break;
+                        }
+                        if (ci_eq(tok, "X")) j.x = v;
+                        else if (ci_eq(tok, "Y")) j.y = v;
+                        else j.z = v;
+                    } else if (ci_eq(tok, "S") || ci_prefix4(tok, "SUPP")) {
+                        j.is_support = 1;
+                    } else if (ci_prefix4(tok, "FREE")) {
+                        j.is_support = 0;
+                    }
+                }
+                if (rc != 0) break;
+            } else {
+                double coords[3] = {0.0, 0.0, 0.0};
+                int n_coords = 0;
+                double v0 = strtod(tok, &ep);
+                if (ep != tok && *ep == '\0' && isfinite(v0)) {
+                    coords[n_coords++] = v0;
+                    while (next_token(&p, tok, sizeof(tok))) {
+                        double vn = strtod(tok, &ep);
+                        if (ep != tok && *ep == '\0' && isfinite(vn) && n_coords < 3) {
+                            coords[n_coords++] = vn;
+                        } else {
+                            if (ci_eq(tok, "S") || ci_prefix4(tok, "SUPP")) j.is_support = 1;
+                            else if (ci_prefix4(tok, "FREE")) j.is_support = 0;
+                            while (next_token(&p, tok, sizeof(tok))) {
+                                if (ci_eq(tok, "S") || ci_prefix4(tok, "SUPP")) j.is_support = 1;
+                                else if (ci_prefix4(tok, "FREE")) j.is_support = 0;
+                            }
+                            break;
+                        }
+                    }
+                    if (n_coords >= 2) {
+                        j.x = coords[0];
+                        j.y = coords[1];
+                        j.z = (n_coords == 3) ? coords[2] : 0.0;
+                        j.coord_2d = (n_coords == 2) ? 1 : 0;
+                        valid_joint = 1;
+                    }
+                }
+            }
+            if (valid_joint) {
                 if (find_joint_index(model, j.id) >= 0) {
                     set_error(model, STRESS_ERR_DUPLICATE_ID,
                               "Duplicate joint ID %d on line %d", j.id, line_no);
                     rc = -1; break;
-                }
-                const char* p = line;
-                char tok[64];
-                while (next_token(&p, tok, sizeof(tok))) {
-                    if (ci_prefix4(tok, "SUPP")) { j.is_support = 1; break; }
                 }
                 if (ensure_capacity((void**)&model->joints, &model->max_joints,
                                     model->num_joints, sizeof(Joint)) != 0) {
@@ -604,8 +1009,40 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 model->joints[model->num_joints++] = j;
             }
         } else if (strcmp(section, "INCI") == 0) {
-            Member m = {0};
-            if (sscanf(line, "%d %d %d", &m.id, &m.j1_id, &m.j2_id) == 3) {
+            const char* p = line;
+            char t_id[64], t_j1[64], t_j2[64], tok[64];
+            if (next_token(&p, t_id, sizeof(t_id)) &&
+                next_token(&p, t_j1, sizeof(t_j1)) &&
+                next_token(&p, t_j2, sizeof(t_j2))) {
+                char* ep = NULL;
+                long mid_l = strtol(t_id, &ep, 10);
+                if (ep == t_id || *ep != '\0') continue;
+                long j1_l = strtol(t_j1, &ep, 10);
+                if (ep == t_j1 || *ep != '\0') continue;
+                long j2_l = strtol(t_j2, &ep, 10);
+                if (ep == t_j2 || *ep != '\0') continue;
+                Member m = {0};
+                m.id = (int)mid_l;
+                m.j1_id = (int)j1_l;
+                m.j2_id = (int)j2_l;
+                while (next_token(&p, tok, sizeof(tok))) {
+                    if (ci_eq(tok, "BETA")) {
+                        char b_tok[64];
+                        if (!next_token(&p, b_tok, sizeof(b_tok))) {
+                            set_error(model, STRESS_ERR_SYNTAX,
+                                      "Missing BETA angle on line %d", line_no);
+                            rc = -1; break;
+                        }
+                        double bv = strtod(b_tok, &ep);
+                        if (ep == b_tok || *ep != '\0' || !isfinite(bv)) {
+                            set_error(model, STRESS_ERR_SYNTAX,
+                                      "Invalid BETA angle on line %d", line_no);
+                            rc = -1; break;
+                        }
+                        m.beta = bv;
+                    }
+                }
+                if (rc != 0) break;
                 if (find_member_index(model, m.id) >= 0) {
                     set_error(model, STRESS_ERR_DUPLICATE_ID,
                               "Duplicate member ID %d on line %d", m.id, line_no);
@@ -643,11 +1080,29 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         rc = -1; break;
                     }
                     pr.end = (int)e_id;
+                } else if (ci_eq(tok, "AX")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.ax = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_ax = 1;
+                    }
+                } else if (ci_eq(tok, "AY")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.ay = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_ay = 1;
+                    }
                 } else if (ci_eq(tok, "AZ")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.az = strtod(v_tok, &ep);
                         if (ep != v_tok && *ep == '\0') pr.has_az = 1;
+                    }
+                } else if (ci_eq(tok, "IX")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.ix = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_ix = 1;
                     }
                 } else if (ci_eq(tok, "IY")) {
                     char v_tok[64];
@@ -655,11 +1110,17 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         pr.iy = strtod(v_tok, &ep);
                         if (ep != v_tok && *ep == '\0') pr.has_iy = 1;
                     }
-                } else if (ci_eq(tok, "IX")) {
+                } else if (ci_eq(tok, "IZ")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
-                        pr.ix = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_ix = 1;
+                        pr.iz = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_iz = 1;
+                    }
+                } else if (ci_eq(tok, "BETA")) {
+                    char v_tok[64];
+                    if (next_token(&p, v_tok, sizeof(v_tok))) {
+                        pr.beta = strtod(v_tok, &ep);
+                        if (ep != v_tok && *ep == '\0') pr.has_beta = 1;
                     }
                 }
             }
@@ -670,7 +1131,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 rc = -1; break;
             }
             prop_rules[num_prop_rules++] = pr;
-        } else if (strcmp(section, "RELE") == 0) {
+        } else if (strcmp(section, "RELE") == 0 || strcmp(section, "SPRI") == 0) {
+            int is_spring_sec = (strcmp(section, "SPRI") == 0);
             const char* p = line;
             char tok[64];
             if (!next_token(&p, tok, sizeof(tok))) continue;
@@ -682,6 +1144,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             rr.end = rr.start;
             char mode = '\0'; // 'F' or 'M'
             while (next_token(&p, tok, sizeof(tok))) {
+                int sp_comp = -1;
                 if (ci_eq(tok, "THRU")) {
                     char end_tok[64];
                     if (!next_token(&p, end_tok, sizeof(end_tok))) {
@@ -700,12 +1163,53 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     mode = 'F';
                 } else if (ci_prefix4(tok, "MOME")) {
                     mode = 'M';
-                } else if (ci_eq(tok, "Z") && mode == 'F') {
-                    rr.fz = 1;
-                } else if (ci_eq(tok, "X") && mode == 'M') {
-                    rr.mx = 1;
-                } else if (ci_eq(tok, "Y") && mode == 'M') {
-                    rr.my = 1;
+                } else if (parse_spring_key(tok, &sp_comp)) {
+                    char vtok[64];
+                    if (!next_token(&p, vtok, sizeof(vtok))) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing spring stiffness after '%s' on line %d", tok, line_no);
+                        rc = -1; break;
+                    }
+                    double kv = strtod(vtok, &ep);
+                    if (ep == vtok || *ep != '\0' || !isfinite(kv) || kv < 0.0) {
+                        set_error(model, STRESS_ERR_GEOMETRY,
+                                  "Invalid spring stiffness '%s' on line %d", vtok, line_no);
+                        rc = -1; break;
+                    }
+                    rr.has_spring[sp_comp] = 1;
+                    rr.spring[sp_comp] = kv;
+                    if (!is_spring_sec) rr.rel[sp_comp] = 1;
+                } else if (mode != '\0' && tok[1] == '\0') {
+                    int comp = dof_index_from_kind_axis(mode, tok[0]);
+                    if (comp < 0) continue;
+                    char vtok[64];
+                    const char* save_p = p;
+                    int has_val = 0;
+                    double kv = 0.0;
+                    if (next_token(&p, vtok, sizeof(vtok))) {
+                        kv = strtod(vtok, &ep);
+                        if (ep != vtok && *ep == '\0') {
+                            has_val = 1;
+                        } else {
+                            p = save_p;
+                        }
+                    }
+                    if (has_val) {
+                        if (!isfinite(kv) || kv < 0.0) {
+                            set_error(model, STRESS_ERR_GEOMETRY,
+                                      "Invalid spring stiffness '%s' on line %d", vtok, line_no);
+                            rc = -1; break;
+                        }
+                        rr.has_spring[comp] = 1;
+                        rr.spring[comp] = kv;
+                        if (!is_spring_sec) rr.rel[comp] = 1;
+                    } else if (is_spring_sec) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing spring stiffness on line %d", line_no);
+                        rc = -1; break;
+                    } else {
+                        rr.rel[comp] = 1;
+                    }
                 }
             }
             if (rc != 0) break;
@@ -921,13 +1425,19 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     }
 
     if (rc == 0) {
+        static const char* const rel_tags[6] = {"FX", "FY", "FZ", "MX", "MY", "MZ"};
+        remap_2d_joints_to_plane(model);
         for (int r = 0; r < num_prop_rules; r++) {
             PropRule pr = prop_rules[r];
             for (int i = 0; i < model->num_members; i++) {
                 if (model->members[i].id >= pr.start && model->members[i].id <= pr.end) {
+                    if (pr.has_ax) model->members[i].ax = pr.ax;
+                    if (pr.has_ay) model->members[i].ay = pr.ay;
                     if (pr.has_az) model->members[i].az = pr.az;
-                    if (pr.has_iy) model->members[i].iy = pr.iy;
                     if (pr.has_ix) model->members[i].ix = pr.ix;
+                    if (pr.has_iy) model->members[i].iy = pr.iy;
+                    if (pr.has_iz) model->members[i].iz = pr.iz;
+                    if (pr.has_beta) model->members[i].beta = pr.beta;
                 }
             }
         }
@@ -937,9 +1447,10 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 if (model->joints[i].id >= rr.start && model->joints[i].id <= rr.end) {
                     char* rel = model->joints[i].releases;
                     size_t cap = sizeof(model->joints[i].releases);
-                    if (rr.fz) append_release_tag(rel, cap, "FZ");
-                    if (rr.mx) append_release_tag(rel, cap, "MX");
-                    if (rr.my) append_release_tag(rel, cap, "MY");
+                    for (int c = 0; c < 6; c++) {
+                        if (rr.rel[c]) append_release_tag(rel, cap, rel_tags[c]);
+                        if (rr.has_spring[c]) model->joints[i].springs[c] = rr.spring[c];
+                    }
                 }
             }
         }
@@ -1144,42 +1655,63 @@ static void build_member_rotation_3d(double dx, double dy, double dz, double L,
     }
 }
 
-static void build_grid_xy_transform(double dx, double dy, double L, double Tn[3][3]) {
-    double R[3][3];
-    build_member_rotation_3d(dx, dy, 0.0, L, 0.0, R);
-    Tn[0][0] = R[2][2]; Tn[0][1] = 0.0;     Tn[0][2] = 0.0;
-    Tn[1][0] = 0.0;     Tn[1][1] = R[0][0]; Tn[1][2] = R[0][1];
-    Tn[2][0] = 0.0;     Tn[2][1] = R[1][0]; Tn[2][2] = R[1][1];
-}
-
-static void build_member_local_stiffness(double E, double G, double az, double iy,
-                                         double ix, double L, double kl[6][6]) {
-    for (int r = 0; r < 6; r++) {
-        for (int col = 0; col < 6; col++) kl[r][col] = 0.0;
+static void build_member_local_stiffness_12(double E, double G, double ax, double ay,
+                                            double az, double ix, double iy, double iz,
+                                            double L, int is_truss, double kl[12][12]) {
+    for (int r = 0; r < 12; r++) {
+        for (int col = 0; col < 12; col++) kl[r][col] = 0.0;
     }
-    double phi = (az > 0.0) ? (12.0 * E * iy / (G * az * L * L)) : 0.0;
-    double denom = 1.0 + phi;
+    double ka = E * ax / L;
+    kl[0][0] = ka;  kl[0][6] = -ka;
+    kl[6][0] = -ka; kl[6][6] = ka;
+    if (is_truss) return;
+
+    double kt = G * ix / L;
+    kl[3][3] = kt;  kl[3][9] = -kt;
+    kl[9][3] = -kt; kl[9][9] = kt;
+
     double L2 = L * L;
     double L3 = L2 * L;
-    double c1 = 12.0 * E * iy / (L3 * denom);
-    double c2 = 6.0 * E * iy / (L2 * denom);
-    double c3 = (4.0 + phi) * E * iy / (L * denom);
-    double c4 = (2.0 - phi) * E * iy / (L * denom);
-    double k_bend[4][4] = {
-        {  c1, -c2, -c1, -c2 },
-        { -c2,  c3,  c2,  c4 },
-        { -c1,  c2,  c1,  c2 },
-        { -c2,  c4,  c2,  c3 }
+
+    /* Flexure in x-y plane (bending about local z): DOFs 1, 5, 7, 11 */
+    double phi_y = (ay > 0.0) ? (12.0 * E * iz / (G * ay * L2)) : 0.0;
+    double dy = 1.0 + phi_y;
+    double c1y = 12.0 * E * iz / (L3 * dy);
+    double c2y = 6.0 * E * iz / (L2 * dy);
+    double c3y = (4.0 + phi_y) * E * iz / (L * dy);
+    double c4y = (2.0 - phi_y) * E * iz / (L * dy);
+    double k_xy[4][4] = {
+        {  c1y,  c2y, -c1y,  c2y },
+        {  c2y,  c3y, -c2y,  c4y },
+        { -c1y, -c2y,  c1y, -c2y },
+        {  c2y,  c4y, -c2y,  c3y }
     };
-    int b_idx[4] = {0, 2, 3, 5};
+    int idx_xy[4] = {1, 5, 7, 11};
     for (int r = 0; r < 4; r++) {
         for (int col = 0; col < 4; col++) {
-            kl[b_idx[r]][b_idx[col]] = k_bend[r][col];
+            kl[idx_xy[r]][idx_xy[col]] = k_xy[r][col];
         }
     }
-    double kt = G * ix / L;
-    kl[1][1] = kt; kl[1][4] = -kt;
-    kl[4][1] = -kt; kl[4][4] = kt;
+
+    /* Flexure in x-z plane (bending about local y): DOFs 2, 4, 8, 10 */
+    double phi_z = (az > 0.0) ? (12.0 * E * iy / (G * az * L2)) : 0.0;
+    double dz = 1.0 + phi_z;
+    double c1z = 12.0 * E * iy / (L3 * dz);
+    double c2z = 6.0 * E * iy / (L2 * dz);
+    double c3z = (4.0 + phi_z) * E * iy / (L * dz);
+    double c4z = (2.0 - phi_z) * E * iy / (L * dz);
+    double k_xz[4][4] = {
+        {  c1z, -c2z, -c1z, -c2z },
+        { -c2z,  c3z,  c2z,  c4z },
+        { -c1z,  c2z,  c1z,  c2z },
+        { -c2z,  c4z,  c2z,  c3z }
+    };
+    int idx_xz[4] = {2, 4, 8, 10};
+    for (int r = 0; r < 4; r++) {
+        for (int col = 0; col < 4; col++) {
+            kl[idx_xz[r]][idx_xz[col]] = k_xz[r][col];
+        }
+    }
 }
 
 static void cantilever_v1_m1(double a, double b, double L, double* V1, double* M1) {
@@ -1189,9 +1721,10 @@ static void cantilever_v1_m1(double a, double b, double L, double* V1, double* M
     *M1 = (2.0 * a * L - 6.0 * b) / L2;
 }
 
-static int compute_member_load_fef(const MemberLoad* ml, double L, double fef_l[6]) {
-    for (int i = 0; i < 6; i++) fef_l[i] = 0.0;
-    if (ml->axis != 'Z') return -1;
+static int compute_member_load_fef_12(const MemberLoad* ml, double L, double fef_l[12]) {
+    for (int i = 0; i < 12; i++) fef_l[i] = 0.0;
+    if (ml->axis != 'X' && ml->axis != 'Y' && ml->axis != 'Z') return -1;
+
     if (ml->type == 'U' || ml->type == 'L') {
         double wa = 0.0, wb = 0.0, la = 0.0, lb = L;
         if (ml->type == 'U') {
@@ -1221,17 +1754,27 @@ static int compute_member_load_fef(const MemberLoad* ml, double L, double fef_l[
         double s3 = (4.0 * wa + wb) / 20.0;
         double F_tot = c * s0;
         double M_load_2 = c * (d2 * s0 + c * s1);
-        double a = 0.5 * c * (d2 * d2 * s0 + 2.0 * d2 * c * s1 + c * c * s2);
-        double b = (c / 6.0) * (d2 * d2 * d2 * s0 + 3.0 * d2 * d2 * c * s1 +
-                                3.0 * d2 * c * c * s2 + c * c * c * s3);
-        double V1 = 0.0, M1 = 0.0;
-        cantilever_v1_m1(a, b, L, &V1, &M1);
-        double V2 = -F_tot - V1;
-        double M2 = -M_load_2 - V1 * L - M1;
-        fef_l[0] = V1;
-        fef_l[2] = M1;
-        fef_l[3] = V2;
-        fef_l[5] = M2;
+        if (ml->axis == 'X') {
+            double fx1 = -M_load_2 / L;
+            double fx2 = -(F_tot + fx1);
+            fef_l[0] = fx1;
+            fef_l[6] = fx2;
+        } else {
+            double a = 0.5 * c * (d2 * d2 * s0 + 2.0 * d2 * c * s1 + c * c * s2);
+            double b = (c / 6.0) * (d2 * d2 * d2 * s0 + 3.0 * d2 * d2 * c * s1 +
+                                    3.0 * d2 * c * c * s2 + c * c * c * s3);
+            double V1 = 0.0, M1 = 0.0;
+            cantilever_v1_m1(a, b, L, &V1, &M1);
+            double V2 = -F_tot - V1;
+            double M2 = -M_load_2 - V1 * L - M1;
+            if (ml->axis == 'Z') {
+                fef_l[2] = V1; fef_l[4] = M1;
+                fef_l[8] = V2; fef_l[10] = M2;
+            } else {
+                fef_l[1] = V1; fef_l[5] = -M1;
+                fef_l[7] = V2; fef_l[11] = -M2;
+            }
+        }
     } else if (ml->type == 'C') {
         double P = ml->vals[0];
         double x1 = (ml->num_vals == 1) ? (0.5 * L) : ml->vals[1];
@@ -1239,16 +1782,24 @@ static int compute_member_load_fef(const MemberLoad* ml, double L, double fef_l[
             return -1;
         }
         double d = L - x1;
-        double a = 0.5 * P * d * d;
-        double b = (P * d * d * d) / 6.0;
-        double V1 = 0.0, M1 = 0.0;
-        cantilever_v1_m1(a, b, L, &V1, &M1);
-        double V2 = -P - V1;
-        double M2 = -P * d - V1 * L - M1;
-        fef_l[0] = V1;
-        fef_l[2] = M1;
-        fef_l[3] = V2;
-        fef_l[5] = M2;
+        if (ml->axis == 'X') {
+            fef_l[0] = -P * d / L;
+            fef_l[6] = -P * x1 / L;
+        } else {
+            double a = 0.5 * P * d * d;
+            double b = (P * d * d * d) / 6.0;
+            double V1 = 0.0, M1 = 0.0;
+            cantilever_v1_m1(a, b, L, &V1, &M1);
+            double V2 = -P - V1;
+            double M2 = -P * d - V1 * L - M1;
+            if (ml->axis == 'Z') {
+                fef_l[2] = V1; fef_l[4] = M1;
+                fef_l[8] = V2; fef_l[10] = M2;
+            } else {
+                fef_l[1] = V1; fef_l[5] = -M1;
+                fef_l[7] = V2; fef_l[11] = -M2;
+            }
+        }
     } else {
         return -1;
     }
@@ -1277,10 +1828,15 @@ int stress_solve(StressModel* model) {
         set_error(model, STRESS_ERR_GEOMETRY, "Model has no joints");
         return -1;
     }
-    if (model->type[0] != '\0' && !ci_eq(model->type, "PLANE GRID")) {
+    StructType stype = STYPE_PLANE_GRID;
+    CoordPlane cplane = CPLANE_XY;
+    int active_dof[6] = {0};
+    if (resolve_structure_type(model, &stype, &cplane, active_dof) != 0) {
         set_error(model, STRESS_ERR_UNSUPPORTED_TYPE, "Unsupported model type '%s'", model->type);
         return -1;
     }
+    int is_truss = (stype == STYPE_PLANE_TRUSS || stype == STYPE_SPACE_TRUSS);
+
     if (model->num_members == 0) {
         if (!model->has_E || !isfinite(model->E) || model->E <= 0.0 ||
             !isfinite(model->G) || model->G < 0.0) {
@@ -1304,13 +1860,14 @@ int stress_solve(StressModel* model) {
     }
 
     int n = model->num_joints;
-    if ((size_t)n > SIZE_MAX / 3) {
+    if ((size_t)n > SIZE_MAX / 6) {
         set_error(model, STRESS_ERR_NOMEM, "Model too large");
         return -1;
     }
-    size_t dofs = (size_t)n * 3;
+    size_t dofs = (size_t)n * 6;
 
-    // Map global DOFs to reduced free DOFs
+    // Map global 6-DOFs per joint to reduced free/spring DOFs
+    static const char* const rel_tags[6] = {"FX", "FY", "FZ", "MX", "MY", "MZ"};
     size_t* dof_map = malloc(dofs * sizeof(size_t));
     if (!dof_map) {
         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating DOF map");
@@ -1318,15 +1875,23 @@ int stress_solve(StressModel* model) {
     }
     size_t num_free = 0;
     for (int i = 0; i < n; i++) {
-        size_t base_dof = (size_t)i * 3;
-        if (!model->joints[i].is_support) {
-            dof_map[base_dof]     = num_free++;
-            dof_map[base_dof + 1] = num_free++;
-            dof_map[base_dof + 2] = num_free++;
-        } else {
-            dof_map[base_dof]     = strstr(model->joints[i].releases, "FZ") ? num_free++ : SIZE_MAX;
-            dof_map[base_dof + 1] = strstr(model->joints[i].releases, "MX") ? num_free++ : SIZE_MAX;
-            dof_map[base_dof + 2] = strstr(model->joints[i].releases, "MY") ? num_free++ : SIZE_MAX;
+        size_t base_dof = (size_t)i * 6;
+        const Joint* j = &model->joints[i];
+        for (int c = 0; c < 6; c++) {
+            if (!isfinite(j->springs[c]) || j->springs[c] < 0.0) {
+                set_error(model, STRESS_ERR_GEOMETRY,
+                          "Invalid spring stiffness on joint %d", j->id);
+                free(dof_map);
+                return -1;
+            }
+            if (!active_dof[c]) {
+                dof_map[base_dof + (size_t)c] = SIZE_MAX;
+            } else if (!j->is_support || j->springs[c] > 0.0 ||
+                       strstr(j->releases, rel_tags[c]) != NULL) {
+                dof_map[base_dof + (size_t)c] = num_free++;
+            } else {
+                dof_map[base_dof + (size_t)c] = SIZE_MAX;
+            }
         }
     }
     if (num_free == 0) {
@@ -1351,11 +1916,19 @@ int stress_solve(StressModel* model) {
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
-        double L = sqrt(dx * dx + dy * dy);
-        if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j2->x) || !isfinite(j2->y) ||
-            !isfinite(L) || L <= 1e-12 || !isfinite(m.az) || m.az < 0.0 ||
-            (m.az > 0.0 && m.G <= 0.0) || !isfinite(m.iy) || m.iy < 0.0 ||
-            !isfinite(m.ix) || m.ix < 0.0) {
+        double dz = j2->z - j1->z;
+        double L = sqrt(dx * dx + dy * dy + dz * dz);
+        if (!isfinite(j1->x) || !isfinite(j1->y) || !isfinite(j1->z) ||
+            !isfinite(j2->x) || !isfinite(j2->y) || !isfinite(j2->z) ||
+            !isfinite(L) || L <= 1e-12 ||
+            !isfinite(m.ax) || m.ax < 0.0 ||
+            !isfinite(m.ay) || m.ay < 0.0 ||
+            !isfinite(m.az) || m.az < 0.0 ||
+            (!is_truss && (m.ay > 0.0 || m.az > 0.0) && m.G <= 0.0) ||
+            !isfinite(m.ix) || m.ix < 0.0 ||
+            !isfinite(m.iy) || m.iy < 0.0 ||
+            !isfinite(m.iz) || m.iz < 0.0 ||
+            !isfinite(m.beta)) {
             set_error(model, STRESS_ERR_GEOMETRY,
                       "Invalid geometry or properties for member %d", m.id);
             free(dof_map);
@@ -1363,11 +1936,15 @@ int stress_solve(StressModel* model) {
         }
         size_t s_idx1 = (size_t)idx1;
         size_t s_idx2 = (size_t)idx2;
-        size_t dof_idx[6] = {s_idx1*3, s_idx1*3+1, s_idx1*3+2, s_idx2*3, s_idx2*3+1, s_idx2*3+2};
-        for (int r = 0; r < 6; r++) {
+        size_t dof_idx[12];
+        for (int c = 0; c < 6; c++) {
+            dof_idx[c] = s_idx1 * 6 + (size_t)c;
+            dof_idx[6 + c] = s_idx2 * 6 + (size_t)c;
+        }
+        for (int r = 0; r < 12; r++) {
             size_t fr = dof_map[dof_idx[r]];
             if (fr == SIZE_MAX) continue;
-            for (int col = 0; col < 6; col++) {
+            for (int col = 0; col < 12; col++) {
                 size_t fc = dof_map[dof_idx[col]];
                 if (fc != SIZE_MAX && fr >= fc && (fr - fc) > bw) {
                     bw = fr - fc;
@@ -1393,6 +1970,8 @@ int stress_solve(StressModel* model) {
         return -1;
     }
 
+    const double deg_to_rad = 3.14159265358979323846 / 180.0;
+
     // Direct banded assembly into reduced lower-band B
     for (int i = 0; i < model->num_members; i++) {
         Member m = model->members[i];
@@ -1402,40 +1981,52 @@ int stress_solve(StressModel* model) {
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
-        double L = sqrt(dx * dx + dy * dy);
+        double dz = j2->z - j1->z;
+        double L = sqrt(dx * dx + dy * dy + dz * dz);
 
-        double kl[6][6];
-        build_member_local_stiffness(m.E, m.G, m.az, m.iy, m.ix, L, kl);
+        double kl[12][12];
+        build_member_local_stiffness_12(m.E, m.G, m.ax, m.ay, m.az,
+                                        m.ix, m.iy, m.iz, L, is_truss, kl);
 
-        double T[6][6] = {0};
-        double Tn[3][3];
-        build_grid_xy_transform(dx, dy, L, Tn);
-        for (int r = 0; r < 3; r++) {
-            for (int col = 0; col < 3; col++) {
-                T[r][col] = Tn[r][col];
-                T[r + 3][col + 3] = Tn[r][col];
+        double R[3][3];
+        build_member_rotation_3d(dx, dy, dz, L, m.beta * deg_to_rad, R);
+        double T[12][12] = {0};
+        for (int blk = 0; blk < 4; blk++) {
+            int off = blk * 3;
+            for (int r = 0; r < 3; r++) {
+                for (int col = 0; col < 3; col++) {
+                    T[off + r][off + col] = R[r][col];
+                }
             }
         }
-        double temp[6][6] = {0};
-        for (int r = 0; r < 6; r++) {
-            for (int col = 0; col < 6; col++) {
-                for (int k = 0; k < 6; k++) temp[r][col] += kl[r][k] * T[k][col];
+        double temp[12][12] = {0};
+        for (int r = 0; r < 12; r++) {
+            for (int col = 0; col < 12; col++) {
+                double sum = 0.0;
+                for (int k = 0; k < 12; k++) sum += kl[r][k] * T[k][col];
+                temp[r][col] = sum;
             }
         }
-        double kg[6][6] = {0};
-        for (int r = 0; r < 6; r++) {
-            for (int col = 0; col < 6; col++) {
-                for (int k = 0; k < 6; k++) kg[r][col] += T[k][r] * temp[k][col];
+        double kg[12][12] = {0};
+        for (int r = 0; r < 12; r++) {
+            for (int col = 0; col < 12; col++) {
+                double sum = 0.0;
+                for (int k = 0; k < 12; k++) sum += T[k][r] * temp[k][col];
+                kg[r][col] = sum;
             }
         }
 
         size_t s_idx1 = (size_t)idx1;
         size_t s_idx2 = (size_t)idx2;
-        size_t dof_idx[6] = {s_idx1*3, s_idx1*3+1, s_idx1*3+2, s_idx2*3, s_idx2*3+1, s_idx2*3+2};
-        for (int r = 0; r < 6; r++) {
+        size_t dof_idx[12];
+        for (int c = 0; c < 6; c++) {
+            dof_idx[c] = s_idx1 * 6 + (size_t)c;
+            dof_idx[6 + c] = s_idx2 * 6 + (size_t)c;
+        }
+        for (int r = 0; r < 12; r++) {
             size_t fr = dof_map[dof_idx[r]];
             if (fr == SIZE_MAX) continue;
-            for (int col = 0; col < 6; col++) {
+            for (int col = 0; col < 12; col++) {
                 size_t fc = dof_map[dof_idx[col]];
                 if (fc != SIZE_MAX && fc <= fr) {
                     B[fr * stride + (fr - fc)] += kg[r][col];
@@ -1444,7 +2035,19 @@ int stress_solve(StressModel* model) {
         }
     }
 
-    // Loads
+    // Add elastic support spring stiffnesses k_s on diagonal
+    for (int i = 0; i < n; i++) {
+        size_t base_dof = (size_t)i * 6;
+        const Joint* j = &model->joints[i];
+        for (int c = 0; c < 6; c++) {
+            if (j->springs[c] > 0.0) {
+                size_t fr = dof_map[base_dof + (size_t)c];
+                if (fr != SIZE_MAX) B[fr * stride] += j->springs[c];
+            }
+        }
+    }
+
+    // Joint loads
     for (int i = 0; i < model->num_joint_loads; i++) {
         int idx = find_joint_index(model, model->joint_loads[i].jid);
         if (idx < 0) {
@@ -1455,16 +2058,17 @@ int stress_solve(StressModel* model) {
         }
         char type = model->joint_loads[i].type;
         char axis = model->joint_loads[i].axis;
-        if (type == 'F' && axis == 'Z') F[(size_t)idx * 3] += model->joint_loads[i].magnitude;
-        else if (type == 'M' && axis == 'X') F[(size_t)idx * 3 + 1] += model->joint_loads[i].magnitude;
-        else if (type == 'M' && axis == 'Y') F[(size_t)idx * 3 + 2] += model->joint_loads[i].magnitude;
-        else {
+        int comp = dof_index_from_kind_axis(type, axis);
+        if (comp < 0 || !active_dof[comp]) {
             set_error(model, STRESS_ERR_LOAD,
-                      "Unsupported plane-grid joint load (%c, %c)", type, axis);
+                      "Unsupported joint load (%c, %c) for structure type", type, axis);
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
+        F[(size_t)idx * 6 + (size_t)comp] += model->joint_loads[i].magnitude;
     }
+
+    // Member loads
     for (int i = 0; i < model->num_member_loads; i++) {
         MemberLoad ml = model->member_loads[i];
         int midx = find_member_index(model, ml.mid);
@@ -1474,33 +2078,36 @@ int stress_solve(StressModel* model) {
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
-        Member* m = &model->members[midx];
-        if (ml.axis != 'Z') {
+        if (stype == STYPE_PLANE_GRID && cplane == CPLANE_XY && ml.axis != 'Z') {
             set_error(model, STRESS_ERR_LOAD,
                       "Unsupported member load axis '%c' on member %d", ml.axis, ml.mid);
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
+        Member* m = &model->members[midx];
         int idx1 = find_joint_index(model, m->j1_id);
         int idx2 = find_joint_index(model, m->j2_id);
         const Joint* j1 = &model->joints[idx1];
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
         double dy = j2->y - j1->y;
-        double L = sqrt(dx * dx + dy * dy);
-        double fef_l[6];
-        if (compute_member_load_fef(&ml, L, fef_l) != 0) {
+        double dz = j2->z - j1->z;
+        double L = sqrt(dx * dx + dy * dy + dz * dz);
+        double fef_l[12];
+        if (compute_member_load_fef_12(&ml, L, fef_l) != 0) {
             set_error(model, STRESS_ERR_LOAD,
                       "Invalid member load parameters on member %d", ml.mid);
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
-        double Tn[3][3];
-        build_grid_xy_transform(dx, dy, L, Tn);
+        double R[3][3];
+        build_member_rotation_3d(dx, dy, dz, L, m->beta * deg_to_rad, R);
         for (int k = 0; k < 3; k++) {
             for (int d = 0; d < 3; d++) {
-                F[(size_t)idx1 * 3 + (size_t)d] -= Tn[k][d] * fef_l[k];
-                F[(size_t)idx2 * 3 + (size_t)d] -= Tn[k][d] * fef_l[k + 3];
+                F[(size_t)idx1 * 6 + (size_t)d]     -= R[k][d] * fef_l[k];
+                F[(size_t)idx1 * 6 + 3 + (size_t)d] -= R[k][d] * fef_l[3 + k];
+                F[(size_t)idx2 * 6 + (size_t)d]     -= R[k][d] * fef_l[6 + k];
+                F[(size_t)idx2 * 6 + 3 + (size_t)d] -= R[k][d] * fef_l[9 + k];
             }
         }
     }
@@ -1515,37 +2122,39 @@ int stress_solve(StressModel* model) {
         return -1;
     }
 
-    model->displacements = calloc(dofs, sizeof(double));
-    model->reactions = calloc(dofs, sizeof(double));
-    if (!model->displacements || !model->reactions) {
+    model->displacements_6 = calloc(dofs, sizeof(double));
+    model->reactions_6 = calloc(dofs, sizeof(double));
+    model->displacements = calloc((size_t)n * 3, sizeof(double));
+    model->reactions = calloc((size_t)n * 3, sizeof(double));
+    if (!model->displacements_6 || !model->reactions_6 ||
+        !model->displacements || !model->reactions) {
         invalidate_results(model);
         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating results");
         free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
         return -1;
     }
     for (size_t d = 0; d < dofs; d++) {
-        if (dof_map[d] != SIZE_MAX) model->displacements[d] = U_sub[dof_map[d]];
+        if (dof_map[d] != SIZE_MAX) model->displacements_6[d] = U_sub[dof_map[d]];
     }
 
     // Subtract joint loads first so element-by-element sum of T^T * f_l gives exact reactions
     for (int i = 0; i < model->num_joint_loads; i++) {
         int idx = find_joint_index(model, model->joint_loads[i].jid);
-        char type = model->joint_loads[i].type;
-        char axis = model->joint_loads[i].axis;
-        if (type == 'F' && axis == 'Z') model->reactions[(size_t)idx * 3] -= model->joint_loads[i].magnitude;
-        else if (type == 'M' && axis == 'X') model->reactions[(size_t)idx * 3 + 1] -= model->joint_loads[i].magnitude;
-        else if (type == 'M' && axis == 'Y') model->reactions[(size_t)idx * 3 + 2] -= model->joint_loads[i].magnitude;
+        int comp = dof_index_from_kind_axis(model->joint_loads[i].type,
+                                            model->joint_loads[i].axis);
+        model->reactions_6[(size_t)idx * 6 + (size_t)comp] -= model->joint_loads[i].magnitude;
     }
 
     if (model->num_members > 0) {
-        if ((size_t)model->num_members > SIZE_MAX / 6) {
+        if ((size_t)model->num_members > SIZE_MAX / 12) {
             invalidate_results(model);
             set_error(model, STRESS_ERR_NOMEM, "Too many members");
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
             return -1;
         }
+        model->member_forces_12 = calloc((size_t)model->num_members * 12, sizeof(double));
         model->member_forces = calloc((size_t)model->num_members * 6, sizeof(double));
-        if (!model->member_forces) {
+        if (!model->member_forces_12 || !model->member_forces) {
             invalidate_results(model);
             set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member forces");
             free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
@@ -1559,56 +2168,77 @@ int stress_solve(StressModel* model) {
             const Joint* j2 = &model->joints[idx2];
             double dx = j2->x - j1->x;
             double dy = j2->y - j1->y;
-            double L = sqrt(dx * dx + dy * dy);
+            double dz = j2->z - j1->z;
+            double L = sqrt(dx * dx + dy * dy + dz * dz);
 
-            double kl[6][6];
-            build_member_local_stiffness(m.E, m.G, m.az, m.iy, m.ix, L, kl);
+            double kl[12][12];
+            build_member_local_stiffness_12(m.E, m.G, m.ax, m.ay, m.az,
+                                            m.ix, m.iy, m.iz, L, is_truss, kl);
 
-            double Tn[3][3];
-            build_grid_xy_transform(dx, dy, L, Tn);
-            double u_g[6] = {
-                model->displacements[(size_t)idx1 * 3],
-                model->displacements[(size_t)idx1 * 3 + 1],
-                model->displacements[(size_t)idx1 * 3 + 2],
-                model->displacements[(size_t)idx2 * 3],
-                model->displacements[(size_t)idx2 * 3 + 1],
-                model->displacements[(size_t)idx2 * 3 + 2]
-            };
-            double u_l[6] = {0};
+            double R[3][3];
+            build_member_rotation_3d(dx, dy, dz, L, m.beta * deg_to_rad, R);
+            const double* u1 = &model->displacements_6[(size_t)idx1 * 6];
+            const double* u2 = &model->displacements_6[(size_t)idx2 * 6];
+            double u_l[12] = {0};
             for (int r = 0; r < 3; r++) {
                 for (int col = 0; col < 3; col++) {
-                    u_l[r] += Tn[r][col] * u_g[col];
-                    u_l[r + 3] += Tn[r][col] * u_g[col + 3];
+                    u_l[r]     += R[r][col] * u1[col];
+                    u_l[3 + r] += R[r][col] * u1[3 + col];
+                    u_l[6 + r] += R[r][col] * u2[col];
+                    u_l[9 + r] += R[r][col] * u2[3 + col];
                 }
             }
-            double f_l[6] = {0};
-            for (int r = 0; r < 6; r++) {
-                for (int col = 0; col < 6; col++) {
-                    f_l[r] += kl[r][col] * u_l[col];
-                }
+            double f_l[12] = {0};
+            for (int r = 0; r < 12; r++) {
+                double sum = 0.0;
+                for (int col = 0; col < 12; col++) sum += kl[r][col] * u_l[col];
+                f_l[r] = sum;
             }
             for (int j = 0; j < model->num_member_loads; j++) {
                 if (model->member_loads[j].mid == m.id) {
-                    double fef_l[6];
-                    if (compute_member_load_fef(&model->member_loads[j], L, fef_l) == 0) {
-                        for (int k = 0; k < 6; k++) f_l[k] += fef_l[k];
+                    double fef_l[12];
+                    if (compute_member_load_fef_12(&model->member_loads[j], L, fef_l) == 0) {
+                        for (int k = 0; k < 12; k++) f_l[k] += fef_l[k];
                     }
                 }
             }
-            for (int k = 0; k < 6; k++) {
-                model->member_forces[(size_t)i * 6 + (size_t)k] = f_l[k];
+            for (int k = 0; k < 12; k++) {
+                model->member_forces_12[(size_t)i * 12 + (size_t)k] = f_l[k];
             }
+            /* Legacy 6-element slice: [Fz1, Mx1, My1, Fz2, Mx2, My2] */
+            model->member_forces[(size_t)i * 6 + 0] = f_l[2];
+            model->member_forces[(size_t)i * 6 + 1] = f_l[3];
+            model->member_forces[(size_t)i * 6 + 2] = f_l[4];
+            model->member_forces[(size_t)i * 6 + 3] = f_l[8];
+            model->member_forces[(size_t)i * 6 + 4] = f_l[9];
+            model->member_forces[(size_t)i * 6 + 5] = f_l[10];
+
             for (int d = 0; d < 3; d++) {
                 for (int k = 0; k < 3; k++) {
-                    model->reactions[(size_t)idx1 * 3 + (size_t)d] += Tn[k][d] * f_l[k];
-                    model->reactions[(size_t)idx2 * 3 + (size_t)d] += Tn[k][d] * f_l[k + 3];
+                    model->reactions_6[(size_t)idx1 * 6 + (size_t)d]     += R[k][d] * f_l[k];
+                    model->reactions_6[(size_t)idx1 * 6 + 3 + (size_t)d] += R[k][d] * f_l[3 + k];
+                    model->reactions_6[(size_t)idx2 * 6 + (size_t)d]     += R[k][d] * f_l[6 + k];
+                    model->reactions_6[(size_t)idx2 * 6 + 3 + (size_t)d] += R[k][d] * f_l[9 + k];
                 }
             }
         }
     }
 
-    for (size_t d = 0; d < dofs; d++) {
-        if (dof_map[d] != SIZE_MAX) model->reactions[d] = 0.0;
+    for (int i = 0; i < n; i++) {
+        const Joint* j = &model->joints[i];
+        for (int c = 0; c < 6; c++) {
+            size_t d = (size_t)i * 6 + (size_t)c;
+            if (dof_map[d] != SIZE_MAX && j->springs[c] == 0.0) {
+                model->reactions_6[d] = 0.0;
+            }
+        }
+        /* Legacy 3-DOF slices: [Z, RotX, RotY] and [FZ, MX, MY] */
+        model->displacements[(size_t)i * 3 + 0] = model->displacements_6[(size_t)i * 6 + 2];
+        model->displacements[(size_t)i * 3 + 1] = model->displacements_6[(size_t)i * 6 + 3];
+        model->displacements[(size_t)i * 3 + 2] = model->displacements_6[(size_t)i * 6 + 4];
+        model->reactions[(size_t)i * 3 + 0] = model->reactions_6[(size_t)i * 6 + 2];
+        model->reactions[(size_t)i * 3 + 1] = model->reactions_6[(size_t)i * 6 + 3];
+        model->reactions[(size_t)i * 3 + 2] = model->reactions_6[(size_t)i * 6 + 4];
     }
 
     free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
@@ -1617,13 +2247,11 @@ int stress_solve(StressModel* model) {
 
 void stress_free(StressModel* model) {
     if (!model) return;
+    invalidate_results(model);
     free(model->joints);
     free(model->members);
     free(model->joint_loads);
     free(model->member_loads);
-    free(model->displacements);
-    free(model->reactions);
-    free(model->member_forces);
     free(model);
 }
 
@@ -1631,16 +2259,22 @@ void stress_free(StressModel* model) {
 int stress_joint_get_id(const Joint* joint) { return joint ? joint->id : 0; }
 double stress_joint_get_x(const Joint* joint) { return joint ? joint->x : 0.0; }
 double stress_joint_get_y(const Joint* joint) { return joint ? joint->y : 0.0; }
+double stress_joint_get_z(const Joint* joint) { return joint ? joint->z : 0.0; }
 int stress_joint_get_is_support(const Joint* joint) { return joint ? joint->is_support : 0; }
 const char* stress_joint_get_releases(const Joint* joint) { return joint ? joint->releases : NULL; }
+const double* stress_joint_get_springs(const Joint* joint) { return joint ? joint->springs : NULL; }
 
 /* Member getters */
 int stress_member_get_id(const Member* member) { return member ? member->id : 0; }
 int stress_member_get_j1_id(const Member* member) { return member ? member->j1_id : 0; }
 int stress_member_get_j2_id(const Member* member) { return member ? member->j2_id : 0; }
+double stress_member_get_ax(const Member* member) { return member ? member->ax : 0.0; }
+double stress_member_get_ay(const Member* member) { return member ? member->ay : 0.0; }
 double stress_member_get_az(const Member* member) { return member ? member->az : 0.0; }
-double stress_member_get_iy(const Member* member) { return member ? member->iy : 0.0; }
 double stress_member_get_ix(const Member* member) { return member ? member->ix : 0.0; }
+double stress_member_get_iy(const Member* member) { return member ? member->iy : 0.0; }
+double stress_member_get_iz(const Member* member) { return member ? member->iz : 0.0; }
+double stress_member_get_beta(const Member* member) { return member ? member->beta : 0.0; }
 double stress_member_get_E(const Member* member) { return member ? member->E : 0.0; }
 double stress_member_get_G(const Member* member) { return member ? member->G : 0.0; }
 
@@ -1688,6 +2322,7 @@ int stress_model_get_max_member_loads(const StressModel* model) { return model ?
 double stress_model_get_E(const StressModel* model) { return model ? model->E : 0.0; }
 double stress_model_get_G(const StressModel* model) { return model ? model->G : 0.0; }
 const char* stress_model_get_type(const StressModel* model) { return model ? model->type : NULL; }
+const char* stress_model_get_plane(const StressModel* model) { return model ? model->plane : NULL; }
 
 const double* stress_model_get_displacements(const StressModel* model) {
     return model ? model->displacements : NULL;
@@ -1697,6 +2332,15 @@ const double* stress_model_get_reactions(const StressModel* model) {
 }
 const double* stress_model_get_member_forces(const StressModel* model) {
     return model ? model->member_forces : NULL;
+}
+const double* stress_model_get_displacements_6(const StressModel* model) {
+    return model ? model->displacements_6 : NULL;
+}
+const double* stress_model_get_reactions_6(const StressModel* model) {
+    return model ? model->reactions_6 : NULL;
+}
+const double* stress_model_get_member_forces_12(const StressModel* model) {
+    return model ? model->member_forces_12 : NULL;
 }
 
 /* Generic array mutator helpers */
@@ -1727,7 +2371,7 @@ static int delete_item(void* arr, int* count, int index, size_t elem_size) {
     return 0;
 }
 
-static int normalize_releases(const char* releases, char out[8]) {
+static int normalize_releases(const char* releases, char out[16]) {
     out[0] = '\0';
     if (!releases) return 0;
     const char* p = releases;
@@ -1736,15 +2380,18 @@ static int normalize_releases(const char* releases, char out[8]) {
         if (!*p) break;
         char c0 = (char)toupper((unsigned char)p[0]);
         char c1 = (char)toupper((unsigned char)p[1]);
-        if (c0 == 'F' && c1 == 'Z') {
-            append_release_tag(out, 8, "FZ");
-            p += 2;
+        if (c0 == 'F' && c1 == 'X') {
+            append_release_tag(out, 16, "FX"); p += 2;
+        } else if (c0 == 'F' && c1 == 'Y') {
+            append_release_tag(out, 16, "FY"); p += 2;
+        } else if (c0 == 'F' && c1 == 'Z') {
+            append_release_tag(out, 16, "FZ"); p += 2;
         } else if (c0 == 'M' && c1 == 'X') {
-            append_release_tag(out, 8, "MX");
-            p += 2;
+            append_release_tag(out, 16, "MX"); p += 2;
         } else if (c0 == 'M' && c1 == 'Y') {
-            append_release_tag(out, 8, "MY");
-            p += 2;
+            append_release_tag(out, 16, "MY"); p += 2;
+        } else if (c0 == 'M' && c1 == 'Z') {
+            append_release_tag(out, 16, "MZ"); p += 2;
         } else {
             return -1;
         }
@@ -1752,11 +2399,13 @@ static int normalize_releases(const char* releases, char out[8]) {
     return 0;
 }
 
-static Joint make_joint(int id, double x, double y, int is_support, const char* releases_norm) {
+static Joint make_joint_3d(int id, double x, double y, double z,
+                           int is_support, const char* releases_norm) {
     Joint j = {0};
     j.id = id;
     j.x = x;
     j.y = y;
+    j.z = z;
     j.is_support = is_support ? 1 : 0;
     if (releases_norm) {
         snprintf(j.releases, sizeof(j.releases), "%s", releases_norm);
@@ -1764,10 +2413,13 @@ static Joint make_joint(int id, double x, double y, int is_support, const char* 
     return j;
 }
 
-static Member make_member(int id, int j1_id, int j2_id, double az, double iy, double ix,
-                          double E, double G) {
+static Member make_member_3d(int id, int j1_id, int j2_id,
+                             double ax, double ay, double az,
+                             double ix, double iy, double iz,
+                             double beta_deg, double E, double G) {
     return (Member){.id = id, .j1_id = j1_id, .j2_id = j2_id,
-                    .az = az, .iy = iy, .ix = ix,
+                    .ax = ax, .ay = ay, .az = az,
+                    .ix = ix, .iy = iy, .iz = iz, .beta = beta_deg,
                     .has_E = 0, .has_G = 0, .E = E, .G = G};
 }
 
@@ -1835,20 +2487,59 @@ int stress_model_set_type(StressModel* model, const char* type) {
     return 0;
 }
 
+int stress_model_set_plane(StressModel* model, const char* plane) {
+    if (!model || !plane) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Null model or plane");
+        return -1;
+    }
+    char norm[4];
+    if (parse_plane_str(plane, NULL, norm) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid plane '%s'", plane);
+        return -1;
+    }
+    snprintf(model->plane, sizeof(model->plane), "%s", norm);
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
 int stress_model_add_joint(StressModel* model, int id, double x, double y,
                            int is_support, const char* releases) {
     if (!model) return -1;
-    return stress_model_insert_joint(model, model->num_joints, id, x, y, is_support, releases);
+    return stress_model_insert_joint_3d(model, model->num_joints, id, x, y, 0.0,
+                                        is_support, releases);
 }
 
 int stress_model_insert_joint(StressModel* model, int index, int id, double x, double y,
                               int is_support, const char* releases) {
+    return stress_model_insert_joint_3d(model, index, id, x, y, 0.0, is_support, releases);
+}
+
+int stress_model_update_joint(StressModel* model, int index, int id, double x, double y,
+                              int is_support, const char* releases) {
+    if (!model || index < 0 || index >= model->num_joints) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint index %d", index);
+        return -1;
+    }
+    return stress_model_update_joint_3d(model, index, id, x, y, model->joints[index].z,
+                                        is_support, releases);
+}
+
+int stress_model_add_joint_3d(StressModel* model, int id, double x, double y, double z,
+                              int is_support, const char* releases) {
     if (!model) return -1;
-    if (!isfinite(x) || !isfinite(y)) {
+    return stress_model_insert_joint_3d(model, model->num_joints, id, x, y, z,
+                                        is_support, releases);
+}
+
+int stress_model_insert_joint_3d(StressModel* model, int index, int id, double x, double y,
+                                 double z, int is_support, const char* releases) {
+    if (!model) return -1;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite joint coordinates");
         return -1;
     }
-    char rel_norm[8];
+    char rel_norm[16];
     if (normalize_releases(releases, rel_norm) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint releases '%s'", releases);
         return -1;
@@ -1857,7 +2548,7 @@ int stress_model_insert_joint(StressModel* model, int index, int id, double x, d
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", id);
         return -1;
     }
-    Joint j = make_joint(id, x, y, is_support, rel_norm);
+    Joint j = make_joint_3d(id, x, y, z, is_support, rel_norm);
     if (insert_item((void**)&model->joints, &model->num_joints, &model->max_joints,
                     index, &j, sizeof(Joint)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint at index %d", index);
@@ -1868,17 +2559,17 @@ int stress_model_insert_joint(StressModel* model, int index, int id, double x, d
     return 0;
 }
 
-int stress_model_update_joint(StressModel* model, int index, int id, double x, double y,
-                              int is_support, const char* releases) {
+int stress_model_update_joint_3d(StressModel* model, int index, int id, double x, double y,
+                                 double z, int is_support, const char* releases) {
     if (!model || index < 0 || index >= model->num_joints) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint index %d", index);
         return -1;
     }
-    if (!isfinite(x) || !isfinite(y)) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite joint coordinates");
         return -1;
     }
-    char rel_norm[8];
+    char rel_norm[16];
     if (normalize_releases(releases, rel_norm) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint releases '%s'", releases);
         return -1;
@@ -1888,7 +2579,37 @@ int stress_model_update_joint(StressModel* model, int index, int id, double x, d
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", id);
         return -1;
     }
-    model->joints[index] = make_joint(id, x, y, is_support, rel_norm);
+    Joint j = make_joint_3d(id, x, y, z, is_support, rel_norm);
+    memcpy(j.springs, model->joints[index].springs, sizeof(j.springs));
+    model->joints[index] = j;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_joint_springs(StressModel* model, int index, const double springs[6]) {
+    if (!model || index < 0 || index >= model->num_joints || !springs) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint index or null springs");
+        return -1;
+    }
+    for (int c = 0; c < 6; c++) {
+        if (!isfinite(springs[c]) || springs[c] < 0.0) {
+            set_error(model, STRESS_ERR_GEOMETRY, "Invalid spring stiffness %g", springs[c]);
+            return -1;
+        }
+    }
+    memcpy(model->joints[index].springs, springs, sizeof(model->joints[index].springs));
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_mirror_joint(StressModel* model, int new_id, int src_id,
+                              char axis, double plane_coord) {
+    if (!model) return -1;
+    if (mirror_joint_internal(model, new_id, src_id, axis, plane_coord, 0, 0) != 0) {
+        return -1;
+    }
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -1908,13 +2629,43 @@ int stress_model_delete_joint(StressModel* model, int index) {
 int stress_model_add_member(StressModel* model, int id, int j1_id, int j2_id,
                             double az, double iy, double ix) {
     if (!model) return -1;
-    return stress_model_insert_member(model, model->num_members, id, j1_id, j2_id, az, iy, ix);
+    return stress_model_insert_member_3d(model, model->num_members, id, j1_id, j2_id,
+                                         0.0, 0.0, az, ix, iy, 0.0, 0.0);
 }
 
 int stress_model_insert_member(StressModel* model, int index, int id, int j1_id, int j2_id,
                                double az, double iy, double ix) {
+    return stress_model_insert_member_3d(model, index, id, j1_id, j2_id,
+                                         0.0, 0.0, az, ix, iy, 0.0, 0.0);
+}
+
+int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id,
+                               double az, double iy, double ix) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    const Member* prev = &model->members[index];
+    return stress_model_update_member_3d(model, index, id, j1_id, j2_id,
+                                         prev->ax, prev->ay, az,
+                                         ix, iy, prev->iz, prev->beta);
+}
+
+int stress_model_add_member_3d(StressModel* model, int id, int j1_id, int j2_id,
+                               double ax, double ay, double az,
+                               double ix, double iy, double iz, double beta_deg) {
     if (!model) return -1;
-    if (!isfinite(az) || az < 0.0 || !isfinite(iy) || iy < 0.0 || !isfinite(ix) || ix < 0.0) {
+    return stress_model_insert_member_3d(model, model->num_members, id, j1_id, j2_id,
+                                         ax, ay, az, ix, iy, iz, beta_deg);
+}
+
+int stress_model_insert_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id,
+                                  double ax, double ay, double az,
+                                  double ix, double iy, double iz, double beta_deg) {
+    if (!model) return -1;
+    if (!isfinite(ax) || ax < 0.0 || !isfinite(ay) || ay < 0.0 || !isfinite(az) || az < 0.0 ||
+        !isfinite(ix) || ix < 0.0 || !isfinite(iy) || iy < 0.0 || !isfinite(iz) || iz < 0.0 ||
+        !isfinite(beta_deg)) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member section properties");
         return -1;
     }
@@ -1922,7 +2673,8 @@ int stress_model_insert_member(StressModel* model, int index, int id, int j1_id,
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate member ID %d", id);
         return -1;
     }
-    Member m = make_member(id, j1_id, j2_id, az, iy, ix, model->E, model->G);
+    Member m = make_member_3d(id, j1_id, j2_id, ax, ay, az, ix, iy, iz,
+                              beta_deg, model->E, model->G);
     if (insert_item((void**)&model->members, &model->num_members, &model->max_members,
                     index, &m, sizeof(Member)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting member at index %d", index);
@@ -1933,13 +2685,16 @@ int stress_model_insert_member(StressModel* model, int index, int id, int j1_id,
     return 0;
 }
 
-int stress_model_update_member(StressModel* model, int index, int id, int j1_id, int j2_id,
-                               double az, double iy, double ix) {
+int stress_model_update_member_3d(StressModel* model, int index, int id, int j1_id, int j2_id,
+                                  double ax, double ay, double az,
+                                  double ix, double iy, double iz, double beta_deg) {
     if (!model || index < 0 || index >= model->num_members) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
         return -1;
     }
-    if (!isfinite(az) || az < 0.0 || !isfinite(iy) || iy < 0.0 || !isfinite(ix) || ix < 0.0) {
+    if (!isfinite(ax) || ax < 0.0 || !isfinite(ay) || ay < 0.0 || !isfinite(az) || az < 0.0 ||
+        !isfinite(ix) || ix < 0.0 || !isfinite(iy) || iy < 0.0 || !isfinite(iz) || iz < 0.0 ||
+        !isfinite(beta_deg)) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member section properties");
         return -1;
     }
@@ -1949,10 +2704,26 @@ int stress_model_update_member(StressModel* model, int index, int id, int j1_id,
         return -1;
     }
     Member prev = model->members[index];
-    Member m = make_member(id, j1_id, j2_id, az, iy, ix, prev.E, prev.G);
+    Member m = make_member_3d(id, j1_id, j2_id, ax, ay, az, ix, iy, iz,
+                              beta_deg, prev.E, prev.G);
     m.has_E = prev.has_E;
     m.has_G = prev.has_G;
     model->members[index] = m;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_member_beta(StressModel* model, int index, double beta_deg) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    if (!isfinite(beta_deg)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite member BETA angle");
+        return -1;
+    }
+    model->members[index].beta = beta_deg;
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -2004,6 +2775,28 @@ int stress_model_set_member_G(StressModel* model, int index, double G) {
 int stress_model_add_joint_load(StressModel* model, int jid, char axis, double magnitude) {
     if (!model) return -1;
     return stress_model_insert_joint_load(model, model->num_joint_loads, jid, axis, magnitude);
+}
+
+int stress_model_add_joint_load_ex(StressModel* model, int jid, char type, char axis,
+                                   double magnitude) {
+    if (!model) return -1;
+    char upper_type = (char)toupper((unsigned char)type);
+    char upper_axis = (char)toupper((unsigned char)axis);
+    if ((upper_type != 'F' && upper_type != 'M') ||
+        (upper_axis != 'X' && upper_axis != 'Y' && upper_axis != 'Z') ||
+        !isfinite(magnitude)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load type, axis, or magnitude");
+        return -1;
+    }
+    JointLoad jl = {.jid = jid, .type = upper_type, .axis = upper_axis, .magnitude = magnitude};
+    if (insert_item((void**)&model->joint_loads, &model->num_joint_loads,
+                    &model->max_joint_loads, model->num_joint_loads, &jl, sizeof(JointLoad)) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint load");
+        return -1;
+    }
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
 }
 
 int stress_model_insert_joint_load(StressModel* model, int index, int jid, char axis,
