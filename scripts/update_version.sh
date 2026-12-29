@@ -12,6 +12,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HEADER_FILE="${ROOT_DIR}/stress.h"
+DOXYFILE="${ROOT_DIR}/Doxyfile"
 
 # 1. Determine version: argument > STRESS_VERSION env > git tag
 VERSION=""
@@ -49,19 +50,31 @@ VERSION_STR="${MAJOR}.${MINOR}.${PATCH}"
 
 # 2. Check if update is needed (idempotent)
 CURRENT_STR="$(grep -E '^#define STRESS_VERSION ' "${HEADER_FILE}" | awk -F'"' '{print $2}' || true)"
+CURRENT_DOXY_STR=""
+if [ -f "${DOXYFILE}" ]; then
+    CURRENT_DOXY_STR="$(grep -E '^PROJECT_NUMBER[[:space:]]*=' "${DOXYFILE}" | sed -E 's/^PROJECT_NUMBER[[:space:]]*=[[:space:]]*//' | tr -d '"' || true)"
+fi
 
-if [ "${CURRENT_STR}" = "${VERSION_STR}" ]; then
+if [ "${CURRENT_STR}" = "${VERSION_STR}" ] && { [ ! -f "${DOXYFILE}" ] || [ "${CURRENT_DOXY_STR}" = "${VERSION_STR}" ]; }; then
     echo "stress.h version is already up to date (${VERSION_STR})."
     exit 0
 fi
 
-# 3. Update stress.h
-sed -i -E \
-  -e "s/^#define STRESS_VERSION_MAJOR .*/#define STRESS_VERSION_MAJOR ${MAJOR}/" \
-  -e "s/^#define STRESS_VERSION_MINOR .*/#define STRESS_VERSION_MINOR ${MINOR}/" \
-  -e "s/^#define STRESS_VERSION_PATCH .*/#define STRESS_VERSION_PATCH ${PATCH}/" \
-  -e "s/^#define STRESS_VERSION_INT .*/#define STRESS_VERSION_INT ${VERSION_INT}/" \
-  -e "s/^#define STRESS_VERSION .*/#define STRESS_VERSION \"${VERSION_STR}\"/" \
-  "${HEADER_FILE}"
+# 3. Update stress.h and Doxyfile
+if [ "${CURRENT_STR}" != "${VERSION_STR}" ]; then
+    sed -i -E \
+      -e "s/^#define STRESS_VERSION_MAJOR .*/#define STRESS_VERSION_MAJOR ${MAJOR}/" \
+      -e "s/^#define STRESS_VERSION_MINOR .*/#define STRESS_VERSION_MINOR ${MINOR}/" \
+      -e "s/^#define STRESS_VERSION_PATCH .*/#define STRESS_VERSION_PATCH ${PATCH}/" \
+      -e "s/^#define STRESS_VERSION_INT .*/#define STRESS_VERSION_INT ${VERSION_INT}/" \
+      -e "s/^#define STRESS_VERSION .*/#define STRESS_VERSION \"${VERSION_STR}\"/" \
+      "${HEADER_FILE}"
+    echo "Updated ${HEADER_FILE} to version ${VERSION_STR} (INT: ${VERSION_INT})"
+fi
 
-echo "Updated ${HEADER_FILE} to version ${VERSION_STR} (INT: ${VERSION_INT})"
+if [ -f "${DOXYFILE}" ] && [ "${CURRENT_DOXY_STR}" != "${VERSION_STR}" ]; then
+    sed -i -E \
+      -e "s/^PROJECT_NUMBER[[:space:]]*=.*/PROJECT_NUMBER         = ${VERSION_STR}/" \
+      "${DOXYFILE}"
+    echo "Updated ${DOXYFILE} to version ${VERSION_STR}"
+fi
