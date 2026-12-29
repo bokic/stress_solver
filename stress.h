@@ -270,8 +270,6 @@ typedef struct StressAxisScale {
  * Function Declarations
  * ========================================================================= */
 
-/* Version & error diagnostics */
-
 /**
  * @brief Return the runtime library version string (e.g. `"1.2.0"`).
  * @return Null-terminated static version string.
@@ -322,8 +320,6 @@ STRESS_API const char* stress_model_get_last_error_msg(const StressModel* model)
  * @return Null-terminated static description string.
  */
 STRESS_API const char* stress_strerror(StressError err);
-
-/* Model lifecycle, I/O & solver */
 
 /**
  * @brief Allocate and initialize an empty ::StressModel.
@@ -377,8 +373,6 @@ STRESS_API int stress_solve(StressModel* model);
  */
 STRESS_API void stress_free(StressModel* model);
 
-/* Joint getters */
-
 /**
  * @brief Return the user-assigned integer ID of @p joint.
  * @param joint Joint handle (returns `0` if `NULL`).
@@ -427,8 +421,6 @@ STRESS_API const char* stress_joint_get_releases(const Joint* joint);
  * @return Pointer to 6 `double`s in model base stiffness units, owned by @p joint.
  */
 STRESS_API const double* stress_joint_get_springs(const Joint* joint);
-
-/* Member getters */
 
 /**
  * @brief Return the user-assigned integer ID of @p member.
@@ -575,8 +567,6 @@ STRESS_API const char* stress_member_get_section_name(const Member* member);
  */
 STRESS_API const double* stress_member_get_section_dims(const Member* member);
 
-/* JointLoad getters */
-
 /**
  * @brief Return the target joint ID of @p load.
  * @param load JointLoad handle (returns `0` if `NULL`).
@@ -604,8 +594,6 @@ STRESS_API char stress_joint_load_get_axis(const JointLoad* load);
  * @return Load magnitude.
  */
 STRESS_API double stress_joint_load_get_magnitude(const JointLoad* load);
-
-/* MemberLoad getters */
 
 /**
  * @brief Return the target member ID of @p load.
@@ -661,8 +649,6 @@ STRESS_API double stress_member_load_get_angle(const MemberLoad* load);
  * @return Pointer to 12 `double`s owned by @p load.
  */
 STRESS_API const double* stress_member_load_get_distortions(const MemberLoad* load);
-
-/* Model properties, metadata & units (getters & setters; setters return 0 on success, -1 on error) */
 
 /**
  * @brief Return the model title string.
@@ -889,8 +875,6 @@ STRESS_API int stress_model_get_segments(const StressModel* model);
  * @return `0` on success, `-1` if @p model is `NULL` or @p num_segments `< 0`.
  */
 STRESS_API int stress_model_set_segments(StressModel* model, int num_segments);
-
-/* Model topology: joints & members */
 
 /**
  * @brief Return a read-only pointer to the joint at 0-based array @p index.
@@ -1267,8 +1251,6 @@ STRESS_API int stress_model_set_member_section_angle(StressModel* model, int ind
  * @return `0` on success, `-1` on invalid index, unknown designation, or bad dimensions.
  */
 STRESS_API int stress_model_set_member_section_aisc(StressModel* model, int index, const char* designation, double bt, double tt, double bb, double tb);
-
-/* Load cases, combinations & loads */
 
 /**
  * @brief Return the total number of load cases (primary + combinations) in @p model.
@@ -1651,8 +1633,6 @@ STRESS_API int stress_model_update_member_load(StressModel* model, int index, in
  */
 STRESS_API int stress_model_delete_member_load(StressModel* model, int index);
 
-/* Analysis results & segment forces */
-
 /**
  * @brief Return the number of active global stiffness equations from the last solve.
  * @param model Model handle (returns `0` if `NULL` or unsolved).
@@ -1773,8 +1753,6 @@ STRESS_API const StressSegmentForce* stress_model_get_member_segment_forces(cons
  * @return Total number of unique stations (including discontinuities), or `0` on error/unsolved.
  */
 STRESS_API size_t stress_model_eval_member_segments(const StressModel* model, size_t case_idx, int member_index, int num_segments, StressSegmentForce* out_stations, size_t max_stations);
-
-/* Standalone utilities: formatting, unit conversion, section calculators & plotting */
 
 /**
  * @brief Snap near-zero floating-point values (`|value| <= 0.5 * 10^(-n_dec)`) to `0.0`.
