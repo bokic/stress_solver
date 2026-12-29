@@ -89,6 +89,8 @@ STRESS_API double stress_member_get_iz(const Member* member);
 STRESS_API double stress_member_get_beta(const Member* member);
 STRESS_API double stress_member_get_E(const Member* member);
 STRESS_API double stress_member_get_G(const Member* member);
+STRESS_API const char* stress_member_get_start_releases(const Member* member);
+STRESS_API const char* stress_member_get_end_releases(const Member* member);
 
 /* JointLoad getters */
 STRESS_API int stress_joint_load_get_jid(const JointLoad* load);
@@ -134,6 +136,9 @@ STRESS_API const double* stress_model_get_member_forces(const StressModel* model
 STRESS_API const double* stress_model_get_displacements_6(const StressModel* model);
 STRESS_API const double* stress_model_get_reactions_6(const StressModel* model);
 STRESS_API const double* stress_model_get_member_forces_12(const StressModel* model);
+STRESS_API size_t stress_model_get_num_equations(const StressModel* model);
+STRESS_API size_t stress_model_get_half_bandwidth(const StressModel* model);
+STRESS_API size_t stress_model_get_banded_size(const StressModel* model);
 
 /* StressModel setters & item mutators (return 0 on success, -1 on error) */
 STRESS_API int stress_model_set_E(StressModel* model, double E);
@@ -177,6 +182,9 @@ STRESS_API int stress_model_set_member_beta(StressModel* model, int index, doubl
 STRESS_API int stress_model_delete_member(StressModel* model, int index);
 STRESS_API int stress_model_set_member_E(StressModel* model, int index, double E);
 STRESS_API int stress_model_set_member_G(StressModel* model, int index, double G);
+STRESS_API int stress_model_set_member_releases(StressModel* model, int index,
+                                                const char* start_releases,
+                                                const char* end_releases);
 
 STRESS_API int stress_model_add_joint_load(StressModel* model, int jid, char axis, double magnitude);
 STRESS_API int stress_model_add_joint_load_ex(StressModel* model, int jid, char type, char axis,

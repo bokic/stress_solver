@@ -27,6 +27,9 @@ struct Member {
     double beta;
     int has_E, has_G;
     double E, G;
+    char start_releases[16];   // subset of "FXFYFZMXMYMZ"
+    char end_releases[16];     // subset of "FXFYFZMXMYMZ"
+    unsigned int release_mask; // bits 0..5 start FX..MZ, bits 6..11 end FX..MZ
 };
 
 struct JointLoad {
@@ -73,6 +76,10 @@ struct StressModel {
     double* displacements_6;  // 6*num_joints: [uX, uY, uZ, rX, rY, rZ]
     double* reactions_6;      // 6*num_joints: [FX, FY, FZ, MX, MY, MZ]
     double* member_forces_12; // 12*num_members: [Fx1,Fy1,Fz1,Mx1,My1,Mz1, Fx2,Fy2,Fz2,Mx2,My2,Mz2]
+
+    size_t num_equations;
+    size_t half_bandwidth;
+    size_t banded_size;
 
     StressError last_error;
     char last_error_msg[160];
@@ -237,6 +244,9 @@ static void invalidate_results(StressModel* model) {
     model->reactions_6 = NULL;
     free(model->member_forces_12);
     model->member_forces_12 = NULL;
+    model->num_equations = 0;
+    model->half_bandwidth = 0;
+    model->banded_size = 0;
 }
 
 static void reset_model(StressModel* model) {
@@ -330,6 +340,28 @@ typedef struct {
     int has_thru;
     MemberLoad ml;
 } MloadRule;
+
+typedef struct {
+    int start, end;
+    int start_rel[6];
+    int end_rel[6];
+} MembReleaseRule;
+
+static unsigned int release_str_to_mask6(const char* rel) {
+    if (!rel) return 0U;
+    static const char* const tags[6] = {"FX", "FY", "FZ", "MX", "MY", "MZ"};
+    unsigned int mask = 0U;
+    for (int c = 0; c < 6; c++) {
+        if (strstr(rel, tags[c]) != NULL) mask |= (1U << c);
+    }
+    return mask;
+}
+
+static void sync_member_release_mask(Member* m) {
+    if (!m) return;
+    m->release_mask = release_str_to_mask6(m->start_releases) |
+                      (release_str_to_mask6(m->end_releases) << 6);
+}
 
 typedef enum {
     STYPE_PLANE_TRUSS = 0,
@@ -716,6 +748,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     int num_prop_rules = 0, max_prop_rules = 0;
     ReleaseRule* rele_rules = NULL;
     int num_rele_rules = 0, max_rele_rules = 0;
+    MembReleaseRule* mrele_rules = NULL;
+    int num_mrele_rules = 0, max_mrele_rules = 0;
     MloadRule* mload_rules = NULL;
     int num_mload_rules = 0, max_mload_rules = 0;
 
@@ -790,6 +824,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "COOR")) { snprintf(section, sizeof(section), "COOR"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "INCI")) { snprintf(section, sizeof(section), "INCI"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "PROP")) { snprintf(section, sizeof(section), "PROP"); continue; }
+        if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "RELE")) { snprintf(section, sizeof(section), "MRELE"); continue; }
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "RELE")) { snprintf(section, sizeof(section), "RELE"); continue; }
         if ((ci_prefix4(t1, "JOIN") || ci_prefix4(t1, "SUPP")) && ci_prefix4(t2, "SPRI")) {
             snprintf(section, sizeof(section), "SPRI"); continue;
@@ -1343,6 +1378,77 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 rc = -1; break;
             }
             mload_rules[num_mload_rules++] = mr;
+        } else if (strcmp(section, "MRELE") == 0) {
+            const char* p = line;
+            char tok[64];
+            if (!next_token(&p, tok, sizeof(tok))) continue;
+            int s_id = 0;
+            if (parse_id_token(tok, &s_id) != 0) continue;
+            MembReleaseRule mrr = {0};
+            mrr.start = s_id;
+            mrr.end = s_id;
+            int end_target = 0; /* 1 = START, 2 = END, 3 = BOTH */
+            char mode = '\0';   /* 'F' or 'M' */
+            while (next_token(&p, tok, sizeof(tok))) {
+                if (ci_eq(tok, "THRU")) {
+                    char end_tok[64];
+                    if (!next_token(&p, end_tok, sizeof(end_tok))) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing end ID after THRU on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    int e_id = 0;
+                    if (parse_id_token(end_tok, &e_id) != 0 || mrr.start > e_id) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Invalid THRU end ID on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    mrr.end = e_id;
+                } else if (ci_prefix4(tok, "STAR")) {
+                    end_target = 1;
+                    mode = '\0';
+                } else if (ci_eq(tok, "END")) {
+                    end_target = 2;
+                    mode = '\0';
+                } else if (ci_prefix4(tok, "BOTH")) {
+                    end_target = 3;
+                    mode = '\0';
+                } else if (ci_prefix4(tok, "FORC")) {
+                    if (end_target == 0) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing START/END before FORCE in MEMBER RELEASES on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    mode = 'F';
+                } else if (ci_prefix4(tok, "MOME")) {
+                    if (end_target == 0) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Missing START/END before MOMENT in MEMBER RELEASES on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    mode = 'M';
+                } else if (mode != '\0' && end_target != 0 && tok[1] == '\0') {
+                    int comp = dof_index_from_kind_axis(mode, tok[0]);
+                    if (comp < 0) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Invalid release axis '%s' in MEMBER RELEASES on line %d", tok, line_no);
+                        rc = -1; break;
+                    }
+                    if (end_target & 1) mrr.start_rel[comp] = 1;
+                    if (end_target & 2) mrr.end_rel[comp] = 1;
+                } else {
+                    set_error(model, STRESS_ERR_SYNTAX,
+                              "Unexpected token '%s' in MEMBER RELEASES on line %d", tok, line_no);
+                    rc = -1; break;
+                }
+            }
+            if (rc != 0) break;
+            if (ensure_capacity((void**)&mrele_rules, &max_mrele_rules,
+                                num_mrele_rules, sizeof(MembReleaseRule)) != 0) {
+                set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member release rules");
+                rc = -1; break;
+            }
+            mrele_rules[num_mrele_rules++] = mrr;
         }
     }
     if (rstat < 0) {
@@ -1454,6 +1560,23 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 }
             }
         }
+        for (int r = 0; r < num_mrele_rules; r++) {
+            MembReleaseRule mrr = mrele_rules[r];
+            for (int i = 0; i < model->num_members; i++) {
+                if (model->members[i].id >= mrr.start && model->members[i].id <= mrr.end) {
+                    Member* m = &model->members[i];
+                    for (int c = 0; c < 6; c++) {
+                        if (mrr.start_rel[c]) {
+                            append_release_tag(m->start_releases, sizeof(m->start_releases), rel_tags[c]);
+                        }
+                        if (mrr.end_rel[c]) {
+                            append_release_tag(m->end_releases, sizeof(m->end_releases), rel_tags[c]);
+                        }
+                    }
+                    sync_member_release_mask(m);
+                }
+            }
+        }
         for (int r = 0; r < num_mload_rules; r++) {
             MloadRule mr = mload_rules[r];
             if (!mr.has_thru) {
@@ -1498,6 +1621,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     free(const_spans);
     free(prop_rules);
     free(rele_rules);
+    free(mrele_rules);
     free(mload_rules);
     free(line);
     if (rc != 0) {
@@ -1541,88 +1665,100 @@ int stress_load_dat(StressModel* model, const char* filename) {
     return rc;
 }
 
-static int solve_banded_spd(double* B, double* F, size_t n, size_t bw, double* U) {
-    if (n == 0) return -1;
-    size_t stride = bw + 1;
-    for (size_t i = 0; i < n; i++) {
-        if (!isfinite(F[i])) return -1;
-        size_t d_max = (i < bw) ? i : bw;
-        for (size_t d = 0; d <= d_max; d++) {
-            if (!isfinite(B[i * stride + d])) return -1;
-        }
+static inline size_t banded_upper_idx(size_t n, size_t half_bw, size_t r, size_t c) {
+    size_t base = r * half_bw + (c - r);
+    if (r > n - half_bw) {
+        size_t d = r - (n - half_bw);
+        base -= (d * (d - 1)) / 2;
     }
+    return base;
+}
 
-    double* scale = malloc(n * sizeof(double));
-    if (!scale) return -1;
+static int factor_banded_cholesky_upper(double* U_packed, double* scale,
+                                        size_t n, size_t half_bw, size_t* out_fail_eq) {
+    if (n == 0 || half_bw == 0 || half_bw > n) return -1;
 
     for (size_t i = 0; i < n; i++) {
-        double diag = B[i * stride];
+        size_t c_max = (i + half_bw < n) ? (i + half_bw - 1) : (n - 1);
+        for (size_t c = i; c <= c_max; c++) {
+            if (!isfinite(U_packed[banded_upper_idx(n, half_bw, i, c)])) {
+                if (out_fail_eq) *out_fail_eq = i;
+                return -1;
+            }
+        }
+        double diag = U_packed[banded_upper_idx(n, half_bw, i, i)];
         if (!isfinite(diag) || diag <= 0.0) {
-            free(scale);
+            if (out_fail_eq) *out_fail_eq = i;
             return -1;
         }
         scale[i] = sqrt(diag);
     }
 
-    for (size_t i = 0; i < n; i++) {
-        F[i] /= scale[i];
-        size_t d_max = (i < bw) ? i : bw;
-        for (size_t d = 0; d <= d_max; d++) {
-            B[i * stride + d] /= (scale[i] * scale[i - d]);
+    for (size_t r = 0; r < n; r++) {
+        size_t c_max = (r + half_bw < n) ? (r + half_bw - 1) : (n - 1);
+        for (size_t c = r; c <= c_max; c++) {
+            U_packed[banded_upper_idx(n, half_bw, r, c)] /= (scale[r] * scale[c]);
         }
     }
 
-    // In-place Cholesky factorization: A_scaled = L * L^T
+    /* In-place upper-triangular Cholesky: K_scaled = U^T * U */
     for (size_t i = 0; i < n; i++) {
-        size_t j_min = (i > bw) ? (i - bw) : 0;
+        size_t j_min = (i + 1 > half_bw) ? (i + 1 - half_bw) : 0;
         for (size_t j = j_min; j < i; j++) {
-            double sum = B[i * stride + (i - j)];
-            for (size_t k = j_min; k < j; k++) {
-                sum -= B[i * stride + (i - k)] * B[j * stride + (j - k)];
+            double sum = U_packed[banded_upper_idx(n, half_bw, j, i)];
+            for (size_t m = j_min; m < j; m++) {
+                sum -= U_packed[banded_upper_idx(n, half_bw, m, j)] *
+                       U_packed[banded_upper_idx(n, half_bw, m, i)];
             }
-            B[i * stride + (i - j)] = sum / B[j * stride];
+            U_packed[banded_upper_idx(n, half_bw, j, i)] =
+                sum / U_packed[banded_upper_idx(n, half_bw, j, j)];
         }
-        double diag_sum = B[i * stride];
-        for (size_t k = j_min; k < i; k++) {
-            double lik = B[i * stride + (i - k)];
-            diag_sum -= lik * lik;
+        double d_i = U_packed[banded_upper_idx(n, half_bw, i, i)];
+        for (size_t m = j_min; m < i; m++) {
+            double umi = U_packed[banded_upper_idx(n, half_bw, m, i)];
+            d_i -= umi * umi;
         }
-        if (!isfinite(diag_sum) || diag_sum <= 1e-12) {
-            free(scale);
+        if (!isfinite(d_i) || d_i <= 1e-12) {
+            if (out_fail_eq) *out_fail_eq = i;
             return -1;
         }
-        B[i * stride] = sqrt(diag_sum);
+        U_packed[banded_upper_idx(n, half_bw, i, i)] = sqrt(d_i);
     }
+    return 0;
+}
 
-    // Forward substitution: L * y = F_scaled
+static int solve_banded_cholesky_upper(const double* U_packed, const double* scale,
+                                       size_t n, size_t half_bw,
+                                       const double* F_rhs, double* u_out) {
+    if (n == 0 || half_bw == 0 || half_bw > n) return -1;
     for (size_t i = 0; i < n; i++) {
-        double sum = F[i];
-        size_t j_min = (i > bw) ? (i - bw) : 0;
-        for (size_t j = j_min; j < i; j++) {
-            sum -= B[i * stride + (i - j)] * U[j];
-        }
-        U[i] = sum / B[i * stride];
+        if (!isfinite(F_rhs[i])) return -1;
     }
 
-    // Backward substitution: L^T * U_scaled = y
+    /* Forward substitution: U^T * y = D^{-1/2} * F */
+    for (size_t i = 0; i < n; i++) {
+        double sum = F_rhs[i] / scale[i];
+        size_t m_min = (i + 1 > half_bw) ? (i + 1 - half_bw) : 0;
+        for (size_t m = m_min; m < i; m++) {
+            sum -= U_packed[banded_upper_idx(n, half_bw, m, i)] * u_out[m];
+        }
+        u_out[i] = sum / U_packed[banded_upper_idx(n, half_bw, i, i)];
+    }
+
+    /* Backward substitution: U * u_scaled = y, then u = D^{-1/2} * u_scaled */
     for (size_t ii = n; ii > 0; ii--) {
         size_t i = ii - 1;
-        double sum = U[i];
-        size_t j_max = (i + bw < n) ? (i + bw) : (n - 1);
+        double sum = u_out[i];
+        size_t j_max = (i + half_bw < n) ? (i + half_bw - 1) : (n - 1);
         for (size_t j = i + 1; j <= j_max; j++) {
-            sum -= B[j * stride + (j - i)] * U[j];
+            sum -= U_packed[banded_upper_idx(n, half_bw, i, j)] * u_out[j];
         }
-        U[i] = sum / B[i * stride];
+        u_out[i] = sum / U_packed[banded_upper_idx(n, half_bw, i, i)];
     }
-
     for (size_t i = 0; i < n; i++) {
-        U[i] /= scale[i];
-        if (!isfinite(U[i])) {
-            free(scale);
-            return -1;
-        }
+        u_out[i] /= scale[i];
+        if (!isfinite(u_out[i])) return -1;
     }
-    free(scale);
     return 0;
 }
 
@@ -1806,6 +1942,321 @@ static int compute_member_load_fef_12(const MemberLoad* ml, double L, double fef
     return 0;
 }
 
+static int condense_member_stiffness_12(double kl[12][12], unsigned int release_mask) {
+    if (release_mask == 0U) return 0;
+    double diag0[12];
+    for (int k = 0; k < 12; k++) diag0[k] = kl[k][k];
+
+    for (int k = 0; k < 12; k++) {
+        if (!(release_mask & (1U << k))) continue;
+        double piv = kl[k][k];
+        if (!isfinite(piv) || diag0[k] <= 0.0 || piv <= 1e-12 * diag0[k]) return -1;
+        for (int i = 0; i < 12; i++) {
+            if (i == k) continue;
+            double factor = kl[i][k] / piv;
+            if (factor == 0.0) continue;
+            for (int j = 0; j < 12; j++) {
+                if (j == k) continue;
+                kl[i][j] -= factor * kl[k][j];
+            }
+        }
+        for (int i = 0; i < 12; i++) {
+            kl[i][k] = 0.0;
+            kl[k][i] = 0.0;
+        }
+    }
+    for (int i = 0; i < 12; i++) {
+        for (int j = i + 1; j < 12; j++) {
+            double avg = 0.5 * (kl[i][j] + kl[j][i]);
+            kl[i][j] = avg;
+            kl[j][i] = avg;
+        }
+    }
+    return 0;
+}
+
+static int condense_member_fef_12(double kl_raw[12][12], unsigned int release_mask,
+                                  double fef[12]) {
+    if (release_mask == 0U) return 0;
+    int rel_idx[12];
+    size_t m = 0;
+    int any_nz = 0;
+    for (int k = 0; k < 12; k++) {
+        if (release_mask & (1U << k)) {
+            rel_idx[m++] = k;
+            if (fef[k] != 0.0) any_nz = 1;
+        }
+    }
+    if (m == 0 || !any_nz) return 0;
+
+    double U_rel[78];
+    double scale_rel[12];
+    double f_rel[12];
+    double u_rel[12];
+    for (size_t r = 0; r < m; r++) {
+        f_rel[r] = fef[rel_idx[r]];
+        for (size_t c = r; c < m; c++) {
+            U_rel[banded_upper_idx(m, m, r, c)] = kl_raw[rel_idx[r]][rel_idx[c]];
+        }
+    }
+    if (factor_banded_cholesky_upper(U_rel, scale_rel, m, m, NULL) != 0) return -1;
+    if (solve_banded_cholesky_upper(U_rel, scale_rel, m, m, f_rel, u_rel) != 0) return -1;
+
+    double u_hat[12] = {0};
+    for (size_t r = 0; r < m; r++) u_hat[rel_idx[r]] = u_rel[r];
+
+    for (int i = 0; i < 12; i++) {
+        double sum = 0.0;
+        for (int j = 0; j < 12; j++) sum += kl_raw[i][j] * u_hat[j];
+        fef[i] -= sum;
+    }
+    for (size_t r = 0; r < m; r++) fef[rel_idx[r]] = 0.0;
+    return 0;
+}
+
+static void shell_sort_ints(int* arr, int count) {
+    int h = 1;
+    while (h < count / 3) h = 3 * h + 1;
+    while (h >= 1) {
+        for (int i = h; i < count; i++) {
+            int v = arr[i];
+            int j = i;
+            while (j >= h && arr[j - h] > v) {
+                arr[j] = arr[j - h];
+                j -= h;
+            }
+            arr[j] = v;
+        }
+        h /= 3;
+    }
+}
+
+static void shell_sort_by_deg(int* arr, int count, const int* deg) {
+    int h = 1;
+    while (h < count / 3) h = 3 * h + 1;
+    while (h >= 1) {
+        for (int i = h; i < count; i++) {
+            int v = arr[i];
+            int dv = deg[v];
+            int j = i;
+            while (j >= h && (deg[arr[j - h]] > dv || (deg[arr[j - h]] == dv && arr[j - h] > v))) {
+                arr[j] = arr[j - h];
+                j -= h;
+            }
+            arr[j] = v;
+        }
+        h /= 3;
+    }
+}
+
+static int compute_perm_span(int n, int nm, const int* m_idx1, const int* m_idx2, const int* order) {
+    int* inv = malloc((size_t)n * sizeof(int));
+    if (!inv) return INT_MAX;
+    for (int i = 0; i < n; i++) inv[order[i]] = i;
+    int max_span = 0;
+    for (int e = 0; e < nm; e++) {
+        int d = inv[m_idx1[e]] - inv[m_idx2[e]];
+        if (d < 0) d = -d;
+        if (d > max_span) max_span = d;
+    }
+    free(inv);
+    return max_span;
+}
+
+static int compute_cuthill_mckee_order(int n, int nm, const int* m_idx1, const int* m_idx2,
+                                       int* out_order) {
+    for (int i = 0; i < n; i++) out_order[i] = i;
+    if (n <= 2 || nm <= 0) return 0;
+
+    int orig_span = compute_perm_span(n, nm, m_idx1, m_idx2, out_order);
+    if (orig_span <= 1) return 0;
+
+    int* deg = calloc((size_t)n, sizeof(int));
+    int* row_ptr = malloc(((size_t)n + 1) * sizeof(int));
+    int* adj = malloc((size_t)nm * 2 * sizeof(int));
+    int* cursor = malloc((size_t)n * sizeof(int));
+    int* comp_nodes = malloc((size_t)n * sizeof(int));
+    int* cand_order = malloc((size_t)n * sizeof(int));
+    int* best_comp_order = malloc((size_t)n * sizeof(int));
+    int* trial_order = malloc((size_t)n * sizeof(int));
+    int* queue = malloc((size_t)n * sizeof(int));
+    int* level = malloc((size_t)n * sizeof(int));
+    int* inv_pos = malloc((size_t)n * sizeof(int));
+    unsigned char* visited = calloc((size_t)n, 1);
+    unsigned char* bfs_vis = malloc((size_t)n);
+
+    if (!deg || !row_ptr || !adj || !cursor || !comp_nodes || !cand_order ||
+        !best_comp_order || !trial_order || !queue || !level || !inv_pos ||
+        !visited || !bfs_vis) {
+        free(deg); free(row_ptr); free(adj); free(cursor); free(comp_nodes);
+        free(cand_order); free(best_comp_order); free(trial_order); free(queue);
+        free(level); free(inv_pos); free(visited); free(bfs_vis);
+        return -1;
+    }
+
+    for (int e = 0; e < nm; e++) {
+        int u = m_idx1[e];
+        int v = m_idx2[e];
+        if (u != v) {
+            deg[u]++;
+            deg[v]++;
+        }
+    }
+    row_ptr[0] = 0;
+    for (int i = 0; i < n; i++) {
+        row_ptr[i + 1] = row_ptr[i] + deg[i];
+        cursor[i] = row_ptr[i];
+    }
+    for (int e = 0; e < nm; e++) {
+        int u = m_idx1[e];
+        int v = m_idx2[e];
+        if (u != v) {
+            adj[cursor[u]++] = v;
+            adj[cursor[v]++] = u;
+        }
+    }
+    /* Deduplicate adjacency lists and sort each vertex's neighbors by ascending degree */
+    for (int i = 0; i < n; i++) {
+        int s = row_ptr[i];
+        int cnt = row_ptr[i + 1] - s;
+        if (cnt > 1) {
+            shell_sort_ints(adj + s, cnt);
+            int w = 0;
+            for (int r = 0; r < cnt; r++) {
+                if (r == 0 || adj[s + r] != adj[s + w - 1]) {
+                    adj[s + w++] = adj[s + r];
+                }
+            }
+            deg[i] = w;
+        } else {
+            deg[i] = cnt;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (deg[i] > 1) shell_sort_by_deg(adj + row_ptr[i], deg[i], deg);
+    }
+
+    int out_pos = 0;
+    for (int start = 0; start < n; start++) {
+        if (visited[start]) continue;
+        if (deg[start] == 0) {
+            visited[start] = 1;
+            cand_order[out_pos++] = start;
+            continue;
+        }
+
+        /* Collect connected component */
+        int comp_cnt = 0;
+        visited[start] = 1;
+        comp_nodes[comp_cnt++] = start;
+        for (int qh = 0; qh < comp_cnt; qh++) {
+            int u = comp_nodes[qh];
+            for (int k = 0; k < deg[u]; k++) {
+                int v = adj[row_ptr[u] + k];
+                if (!visited[v]) {
+                    visited[v] = 1;
+                    comp_nodes[comp_cnt++] = v;
+                }
+            }
+        }
+
+        /* Sort component nodes by ascending degree to pick candidate roots */
+        shell_sort_by_deg(comp_nodes, comp_cnt, deg);
+        int roots[16];
+        int num_roots = 0;
+        int min_take = (comp_cnt < 8) ? comp_cnt : 8;
+        for (int k = 0; k < min_take; k++) roots[num_roots++] = comp_nodes[k];
+
+        /* Add up to 4 pseudo-peripheral endpoints via George-Liu level-structure walks */
+        int walk_root = comp_nodes[0];
+        for (int step = 0; step < 4; step++) {
+            for (int k = 0; k < comp_cnt; k++) bfs_vis[comp_nodes[k]] = 0;
+            int q_tail = 0;
+            bfs_vis[walk_root] = 1;
+            level[walk_root] = 0;
+            queue[q_tail++] = walk_root;
+            int max_lvl = 0;
+            for (int qh = 0; qh < q_tail; qh++) {
+                int u = queue[qh];
+                for (int k = 0; k < deg[u]; k++) {
+                    int v = adj[row_ptr[u] + k];
+                    if (!bfs_vis[v]) {
+                        bfs_vis[v] = 1;
+                        level[v] = level[u] + 1;
+                        if (level[v] > max_lvl) max_lvl = level[v];
+                        queue[q_tail++] = v;
+                    }
+                }
+            }
+            int next_root = -1;
+            for (int qh = 0; qh < q_tail; qh++) {
+                int u = queue[qh];
+                if (level[u] == max_lvl && (next_root < 0 || deg[u] < deg[next_root])) {
+                    next_root = u;
+                }
+            }
+            if (next_root < 0) break;
+            int dup = 0;
+            for (int r = 0; r < num_roots; r++) {
+                if (roots[r] == next_root) { dup = 1; break; }
+            }
+            if (!dup && num_roots < 16) roots[num_roots++] = next_root;
+            if (next_root == walk_root) break;
+            walk_root = next_root;
+        }
+
+        int best_span = INT_MAX;
+        for (int r = 0; r < num_roots; r++) {
+            int root = roots[r];
+            for (int k = 0; k < comp_cnt; k++) bfs_vis[comp_nodes[k]] = 0;
+            int q_tail = 0;
+            bfs_vis[root] = 1;
+            queue[q_tail++] = root;
+            for (int qh = 0; qh < q_tail; qh++) {
+                int u = queue[qh];
+                for (int k = 0; k < deg[u]; k++) {
+                    int v = adj[row_ptr[u] + k];
+                    if (!bfs_vis[v]) {
+                        bfs_vis[v] = 1;
+                        queue[q_tail++] = v;
+                    }
+                }
+            }
+            /* Reverse Cuthill-McKee */
+            for (int k = 0; k < comp_cnt; k++) {
+                trial_order[k] = queue[comp_cnt - 1 - k];
+                inv_pos[trial_order[k]] = k;
+            }
+            int cspan = 0;
+            for (int k = 0; k < comp_cnt; k++) {
+                int u = trial_order[k];
+                for (int j = 0; j < deg[u]; j++) {
+                    int v = adj[row_ptr[u] + j];
+                    int d = inv_pos[u] - inv_pos[v];
+                    if (d < 0) d = -d;
+                    if (d > cspan) cspan = d;
+                }
+            }
+            if (cspan < best_span) {
+                best_span = cspan;
+                memcpy(best_comp_order, trial_order, (size_t)comp_cnt * sizeof(int));
+            }
+        }
+        memcpy(cand_order + out_pos, best_comp_order, (size_t)comp_cnt * sizeof(int));
+        out_pos += comp_cnt;
+    }
+
+    int new_span = compute_perm_span(n, nm, m_idx1, m_idx2, cand_order);
+    if (new_span < orig_span) {
+        memcpy(out_order, cand_order, (size_t)n * sizeof(int));
+    }
+
+    free(deg); free(row_ptr); free(adj); free(cursor); free(comp_nodes);
+    free(cand_order); free(best_comp_order); free(trial_order); free(queue);
+    free(level); free(inv_pos); free(visited); free(bfs_vis);
+    return 0;
+}
+
 static int find_joint_index(const StressModel* model, int jid) {
     for (int j = 0; j < model->num_joints; j++) {
         if (model->joints[j].id == jid) return j;
@@ -1860,58 +2311,61 @@ int stress_solve(StressModel* model) {
     }
 
     int n = model->num_joints;
+    int nm = model->num_members;
     if ((size_t)n > SIZE_MAX / 6) {
         set_error(model, STRESS_ERR_NOMEM, "Model too large");
         return -1;
     }
     size_t dofs = (size_t)n * 6;
 
-    // Map global 6-DOFs per joint to reduced free/spring DOFs
+    // Validate springs and check that at least one active free/spring DOF exists
     static const char* const rel_tags[6] = {"FX", "FY", "FZ", "MX", "MY", "MZ"};
-    size_t* dof_map = malloc(dofs * sizeof(size_t));
-    if (!dof_map) {
-        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating DOF map");
-        return -1;
-    }
+    static const char* const dof_names[6] = {"UX", "UY", "UZ", "RX", "RY", "RZ"};
     size_t num_free = 0;
     for (int i = 0; i < n; i++) {
-        size_t base_dof = (size_t)i * 6;
         const Joint* j = &model->joints[i];
         for (int c = 0; c < 6; c++) {
             if (!isfinite(j->springs[c]) || j->springs[c] < 0.0) {
                 set_error(model, STRESS_ERR_GEOMETRY,
                           "Invalid spring stiffness on joint %d", j->id);
-                free(dof_map);
                 return -1;
             }
-            if (!active_dof[c]) {
-                dof_map[base_dof + (size_t)c] = SIZE_MAX;
-            } else if (!j->is_support || j->springs[c] > 0.0 ||
-                       strstr(j->releases, rel_tags[c]) != NULL) {
-                dof_map[base_dof + (size_t)c] = num_free++;
-            } else {
-                dof_map[base_dof + (size_t)c] = SIZE_MAX;
+            if (active_dof[c] && (!j->is_support || j->springs[c] > 0.0 ||
+                                    strstr(j->releases, rel_tags[c]) != NULL)) {
+                num_free++;
             }
         }
     }
     if (num_free == 0) {
         set_error(model, STRESS_ERR_SINGULAR, "No free degrees of freedom");
-        free(dof_map);
         return -1;
     }
 
-    // Validate members and compute reduced half-bandwidth
-    size_t bw = 0;
-    for (int i = 0; i < model->num_members; i++) {
+    int* m_idx1 = NULL;
+    int* m_idx2 = NULL;
+    if (nm > 0) {
+        m_idx1 = malloc((size_t)nm * sizeof(int));
+        m_idx2 = malloc((size_t)nm * sizeof(int));
+        if (!m_idx1 || !m_idx2) {
+            set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member indices");
+            free(m_idx1); free(m_idx2);
+            return -1;
+        }
+    }
+
+    // Validate members & member end releases
+    for (int i = 0; i < nm; i++) {
         Member m = model->members[i];
         int idx1 = find_joint_index(model, m.j1_id);
         int idx2 = find_joint_index(model, m.j2_id);
         if (idx1 < 0 || idx2 < 0) {
             set_error(model, STRESS_ERR_MISSING_REF,
                       "Member %d references missing joint (%d or %d)", m.id, m.j1_id, m.j2_id);
-            free(dof_map);
+            free(m_idx1); free(m_idx2);
             return -1;
         }
+        m_idx1[i] = idx1;
+        m_idx2[i] = idx2;
         const Joint* j1 = &model->joints[idx1];
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
@@ -1931,11 +2385,57 @@ int stress_solve(StressModel* model) {
             !isfinite(m.beta)) {
             set_error(model, STRESS_ERR_GEOMETRY,
                       "Invalid geometry or properties for member %d", m.id);
-            free(dof_map);
+            free(m_idx1); free(m_idx2);
             return -1;
         }
-        size_t s_idx1 = (size_t)idx1;
-        size_t s_idx2 = (size_t)idx2;
+        if (m.release_mask != 0U) {
+            double kl_chk[12][12];
+            build_member_local_stiffness_12(m.E, m.G, m.ax, m.ay, m.az,
+                                            m.ix, m.iy, m.iz, L, is_truss, kl_chk);
+            if (condense_member_stiffness_12(kl_chk, m.release_mask) != 0) {
+                set_error(model, STRESS_ERR_SINGULAR,
+                          "Unstable member release on member %d", m.id);
+                free(m_idx1); free(m_idx2);
+                return -1;
+            }
+        }
+    }
+
+    int* joint_order = malloc((size_t)n * sizeof(int));
+    size_t* dof_map = malloc(dofs * sizeof(size_t));
+    size_t* eq_to_dof = malloc(num_free * sizeof(size_t));
+    if (!joint_order || !dof_map || !eq_to_dof) {
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating equation maps");
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+        return -1;
+    }
+    if (compute_cuthill_mckee_order(n, nm, m_idx1, m_idx2, joint_order) != 0) {
+        set_error(model, STRESS_ERR_NOMEM, "Out of memory optimizing joint bandwidth");
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+        return -1;
+    }
+
+    size_t eq_idx = 0;
+    for (int ord = 0; ord < n; ord++) {
+        int i = joint_order[ord];
+        size_t base_dof = (size_t)i * 6;
+        const Joint* j = &model->joints[i];
+        for (int c = 0; c < 6; c++) {
+            if (active_dof[c] && (!j->is_support || j->springs[c] > 0.0 ||
+                                    strstr(j->releases, rel_tags[c]) != NULL)) {
+                dof_map[base_dof + (size_t)c] = eq_idx;
+                eq_to_dof[eq_idx] = base_dof + (size_t)c;
+                eq_idx++;
+            } else {
+                dof_map[base_dof + (size_t)c] = SIZE_MAX;
+            }
+        }
+    }
+
+    size_t max_diff = 0;
+    for (int i = 0; i < nm; i++) {
+        size_t s_idx1 = (size_t)m_idx1[i];
+        size_t s_idx2 = (size_t)m_idx2[i];
         size_t dof_idx[12];
         for (int c = 0; c < 6; c++) {
             dof_idx[c] = s_idx1 * 6 + (size_t)c;
@@ -1946,37 +2446,41 @@ int stress_solve(StressModel* model) {
             if (fr == SIZE_MAX) continue;
             for (int col = 0; col < 12; col++) {
                 size_t fc = dof_map[dof_idx[col]];
-                if (fc != SIZE_MAX && fr >= fc && (fr - fc) > bw) {
-                    bw = fr - fc;
+                if (fc != SIZE_MAX && fr >= fc && (fr - fc) > max_diff) {
+                    max_diff = fr - fc;
                 }
             }
         }
     }
 
-    size_t stride = bw + 1;
-    if (num_free > SIZE_MAX / stride) {
+    size_t half_bw = max_diff + 1;
+    if (half_bw > num_free) half_bw = num_free;
+    if (num_free > SIZE_MAX / half_bw) {
         set_error(model, STRESS_ERR_NOMEM, "Banded system too large");
-        free(dof_map);
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
         return -1;
     }
+    size_t packed_size = num_free * half_bw - (half_bw * (half_bw - 1)) / 2;
 
-    double* B = calloc(num_free * stride, sizeof(double));
+    double* U_packed = calloc(packed_size, sizeof(double));
+    double* scale = malloc(num_free * sizeof(double));
     double* F = calloc(dofs, sizeof(double));
     double* F_sub = calloc(num_free, sizeof(double));
     double* U_sub = calloc(num_free, sizeof(double));
-    if (!B || !F || !F_sub || !U_sub) {
+    if (!U_packed || !scale || !F || !F_sub || !U_sub) {
         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating banded system");
-        free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+        free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
         return -1;
     }
 
     const double deg_to_rad = 3.14159265358979323846 / 180.0;
 
-    // Direct banded assembly into reduced lower-band B
-    for (int i = 0; i < model->num_members; i++) {
+    // Direct packed upper-triangular banded assembly
+    for (int i = 0; i < nm; i++) {
         Member m = model->members[i];
-        int idx1 = find_joint_index(model, m.j1_id);
-        int idx2 = find_joint_index(model, m.j2_id);
+        int idx1 = m_idx1[i];
+        int idx2 = m_idx2[i];
         const Joint* j1 = &model->joints[idx1];
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
@@ -1987,6 +2491,9 @@ int stress_solve(StressModel* model) {
         double kl[12][12];
         build_member_local_stiffness_12(m.E, m.G, m.ax, m.ay, m.az,
                                         m.ix, m.iy, m.iz, L, is_truss, kl);
+        if (m.release_mask != 0U) {
+            condense_member_stiffness_12(kl, m.release_mask);
+        }
 
         double R[3][3];
         build_member_rotation_3d(dx, dy, dz, L, m.beta * deg_to_rad, R);
@@ -2028,8 +2535,8 @@ int stress_solve(StressModel* model) {
             if (fr == SIZE_MAX) continue;
             for (int col = 0; col < 12; col++) {
                 size_t fc = dof_map[dof_idx[col]];
-                if (fc != SIZE_MAX && fc <= fr) {
-                    B[fr * stride + (fr - fc)] += kg[r][col];
+                if (fc != SIZE_MAX && fr <= fc) {
+                    U_packed[banded_upper_idx(num_free, half_bw, fr, fc)] += kg[r][col];
                 }
             }
         }
@@ -2042,7 +2549,9 @@ int stress_solve(StressModel* model) {
         for (int c = 0; c < 6; c++) {
             if (j->springs[c] > 0.0) {
                 size_t fr = dof_map[base_dof + (size_t)c];
-                if (fr != SIZE_MAX) B[fr * stride] += j->springs[c];
+                if (fr != SIZE_MAX) {
+                    U_packed[banded_upper_idx(num_free, half_bw, fr, fr)] += j->springs[c];
+                }
             }
         }
     }
@@ -2053,7 +2562,8 @@ int stress_solve(StressModel* model) {
         if (idx < 0) {
             set_error(model, STRESS_ERR_MISSING_REF,
                       "Joint load references missing joint %d", model->joint_loads[i].jid);
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         char type = model->joint_loads[i].type;
@@ -2062,31 +2572,34 @@ int stress_solve(StressModel* model) {
         if (comp < 0 || !active_dof[comp]) {
             set_error(model, STRESS_ERR_LOAD,
                       "Unsupported joint load (%c, %c) for structure type", type, axis);
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         F[(size_t)idx * 6 + (size_t)comp] += model->joint_loads[i].magnitude;
     }
 
-    // Member loads
+    // Member loads (with static condensation for member end releases)
     for (int i = 0; i < model->num_member_loads; i++) {
         MemberLoad ml = model->member_loads[i];
         int midx = find_member_index(model, ml.mid);
         if (midx < 0) {
             set_error(model, STRESS_ERR_MISSING_REF,
                       "Member load references missing member %d", ml.mid);
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         if (stype == STYPE_PLANE_GRID && cplane == CPLANE_XY && ml.axis != 'Z') {
             set_error(model, STRESS_ERR_LOAD,
                       "Unsupported member load axis '%c' on member %d", ml.axis, ml.mid);
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
         Member* m = &model->members[midx];
-        int idx1 = find_joint_index(model, m->j1_id);
-        int idx2 = find_joint_index(model, m->j2_id);
+        int idx1 = m_idx1[midx];
+        int idx2 = m_idx2[midx];
         const Joint* j1 = &model->joints[idx1];
         const Joint* j2 = &model->joints[idx2];
         double dx = j2->x - j1->x;
@@ -2097,8 +2610,21 @@ int stress_solve(StressModel* model) {
         if (compute_member_load_fef_12(&ml, L, fef_l) != 0) {
             set_error(model, STRESS_ERR_LOAD,
                       "Invalid member load parameters on member %d", ml.mid);
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
+        }
+        if (m->release_mask != 0U) {
+            double kl_raw[12][12];
+            build_member_local_stiffness_12(m->E, m->G, m->ax, m->ay, m->az,
+                                            m->ix, m->iy, m->iz, L, is_truss, kl_raw);
+            if (condense_member_fef_12(kl_raw, m->release_mask, fef_l) != 0) {
+                set_error(model, STRESS_ERR_SINGULAR,
+                          "Unstable member release on member %d", m->id);
+                free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
+                return -1;
+            }
         }
         double R[3][3];
         build_member_rotation_3d(dx, dy, dz, L, m->beta * deg_to_rad, R);
@@ -2116,11 +2642,27 @@ int stress_solve(StressModel* model) {
         if (dof_map[d] != SIZE_MAX) F_sub[dof_map[d]] = F[d];
     }
 
-    if (solve_banded_spd(B, F_sub, num_free, bw, U_sub) != 0) {
-        set_error(model, STRESS_ERR_SINGULAR, "Stiffness matrix is singular or ill-conditioned");
-        free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+    size_t fail_eq = 0;
+    if (factor_banded_cholesky_upper(U_packed, scale, num_free, half_bw, &fail_eq) != 0) {
+        size_t bad_dof = eq_to_dof[fail_eq];
+        int bad_jid = model->joints[bad_dof / 6].id;
+        set_error(model, STRESS_ERR_SINGULAR,
+                  "Stiffness matrix is singular or unstable at joint %d (%s)",
+                  bad_jid, dof_names[bad_dof % 6]);
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+        free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
         return -1;
     }
+    if (solve_banded_cholesky_upper(U_packed, scale, num_free, half_bw, F_sub, U_sub) != 0) {
+        set_error(model, STRESS_ERR_SINGULAR, "Stiffness matrix is singular or ill-conditioned");
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+        free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
+        return -1;
+    }
+
+    model->num_equations = num_free;
+    model->half_bandwidth = half_bw;
+    model->banded_size = packed_size;
 
     model->displacements_6 = calloc(dofs, sizeof(double));
     model->reactions_6 = calloc(dofs, sizeof(double));
@@ -2130,7 +2672,8 @@ int stress_solve(StressModel* model) {
         !model->displacements || !model->reactions) {
         invalidate_results(model);
         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating results");
-        free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+        free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+        free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
         return -1;
     }
     for (size_t d = 0; d < dofs; d++) {
@@ -2145,25 +2688,27 @@ int stress_solve(StressModel* model) {
         model->reactions_6[(size_t)idx * 6 + (size_t)comp] -= model->joint_loads[i].magnitude;
     }
 
-    if (model->num_members > 0) {
-        if ((size_t)model->num_members > SIZE_MAX / 12) {
+    if (nm > 0) {
+        if ((size_t)nm > SIZE_MAX / 12) {
             invalidate_results(model);
             set_error(model, STRESS_ERR_NOMEM, "Too many members");
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
-        model->member_forces_12 = calloc((size_t)model->num_members * 12, sizeof(double));
-        model->member_forces = calloc((size_t)model->num_members * 6, sizeof(double));
+        model->member_forces_12 = calloc((size_t)nm * 12, sizeof(double));
+        model->member_forces = calloc((size_t)nm * 6, sizeof(double));
         if (!model->member_forces_12 || !model->member_forces) {
             invalidate_results(model);
             set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member forces");
-            free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+            free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
             return -1;
         }
-        for (int i = 0; i < model->num_members; i++) {
+        for (int i = 0; i < nm; i++) {
             Member m = model->members[i];
-            int idx1 = find_joint_index(model, m.j1_id);
-            int idx2 = find_joint_index(model, m.j2_id);
+            int idx1 = m_idx1[i];
+            int idx2 = m_idx2[i];
             const Joint* j1 = &model->joints[idx1];
             const Joint* j2 = &model->joints[idx2];
             double dx = j2->x - j1->x;
@@ -2171,9 +2716,14 @@ int stress_solve(StressModel* model) {
             double dz = j2->z - j1->z;
             double L = sqrt(dx * dx + dy * dy + dz * dz);
 
+            double kl_raw[12][12];
             double kl[12][12];
             build_member_local_stiffness_12(m.E, m.G, m.ax, m.ay, m.az,
-                                            m.ix, m.iy, m.iz, L, is_truss, kl);
+                                            m.ix, m.iy, m.iz, L, is_truss, kl_raw);
+            memcpy(kl, kl_raw, sizeof(kl));
+            if (m.release_mask != 0U) {
+                condense_member_stiffness_12(kl, m.release_mask);
+            }
 
             double R[3][3];
             build_member_rotation_3d(dx, dy, dz, L, m.beta * deg_to_rad, R);
@@ -2198,8 +2748,16 @@ int stress_solve(StressModel* model) {
                 if (model->member_loads[j].mid == m.id) {
                     double fef_l[12];
                     if (compute_member_load_fef_12(&model->member_loads[j], L, fef_l) == 0) {
+                        if (m.release_mask != 0U) {
+                            condense_member_fef_12(kl_raw, m.release_mask, fef_l);
+                        }
                         for (int k = 0; k < 12; k++) f_l[k] += fef_l[k];
                     }
+                }
+            }
+            if (m.release_mask != 0U) {
+                for (int k = 0; k < 12; k++) {
+                    if (m.release_mask & (1U << k)) f_l[k] = 0.0;
                 }
             }
             for (int k = 0; k < 12; k++) {
@@ -2241,7 +2799,8 @@ int stress_solve(StressModel* model) {
         model->reactions[(size_t)i * 3 + 2] = model->reactions_6[(size_t)i * 6 + 4];
     }
 
-    free(dof_map); free(B); free(F); free(F_sub); free(U_sub);
+    free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+    free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
     return 0;
 }
 
@@ -2277,6 +2836,12 @@ double stress_member_get_iz(const Member* member) { return member ? member->iz :
 double stress_member_get_beta(const Member* member) { return member ? member->beta : 0.0; }
 double stress_member_get_E(const Member* member) { return member ? member->E : 0.0; }
 double stress_member_get_G(const Member* member) { return member ? member->G : 0.0; }
+const char* stress_member_get_start_releases(const Member* member) {
+    return member ? member->start_releases : NULL;
+}
+const char* stress_member_get_end_releases(const Member* member) {
+    return member ? member->end_releases : NULL;
+}
 
 /* JointLoad getters */
 int stress_joint_load_get_jid(const JointLoad* load) { return load ? load->jid : 0; }
@@ -2341,6 +2906,15 @@ const double* stress_model_get_reactions_6(const StressModel* model) {
 }
 const double* stress_model_get_member_forces_12(const StressModel* model) {
     return model ? model->member_forces_12 : NULL;
+}
+size_t stress_model_get_num_equations(const StressModel* model) {
+    return model ? model->num_equations : 0;
+}
+size_t stress_model_get_half_bandwidth(const StressModel* model) {
+    return model ? model->half_bandwidth : 0;
+}
+size_t stress_model_get_banded_size(const StressModel* model) {
+    return model ? model->banded_size : 0;
 }
 
 /* Generic array mutator helpers */
@@ -2708,6 +3282,9 @@ int stress_model_update_member_3d(StressModel* model, int index, int id, int j1_
                               beta_deg, prev.E, prev.G);
     m.has_E = prev.has_E;
     m.has_G = prev.has_G;
+    memcpy(m.start_releases, prev.start_releases, sizeof(m.start_releases));
+    memcpy(m.end_releases, prev.end_releases, sizeof(m.end_releases));
+    m.release_mask = prev.release_mask;
     model->members[index] = m;
     clear_error(model);
     invalidate_results(model);
@@ -2767,6 +3344,34 @@ int stress_model_set_member_G(StressModel* model, int index, double G) {
     }
     model->members[index].G = G;
     model->members[index].has_G = 1;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_member_releases(StressModel* model, int index,
+                                     const char* start_releases,
+                                     const char* end_releases) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    char s_norm[16], e_norm[16];
+    if (normalize_releases(start_releases, s_norm) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG,
+                  "Invalid start releases '%s'", start_releases);
+        return -1;
+    }
+    if (normalize_releases(end_releases, e_norm) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG,
+                  "Invalid end releases '%s'", end_releases);
+        return -1;
+    }
+    snprintf(model->members[index].start_releases,
+             sizeof(model->members[index].start_releases), "%s", s_norm);
+    snprintf(model->members[index].end_releases,
+             sizeof(model->members[index].end_releases), "%s", e_norm);
+    sync_member_release_mask(&model->members[index]);
     clear_error(model);
     invalidate_results(model);
     return 0;

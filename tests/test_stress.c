@@ -1506,6 +1506,164 @@ static void test_symmetry_and_elastic_support_springs(void) {
     stress_free(sp);
 }
 
+static void test_member_end_releases_condensation(void) {
+    // 1. Propped cantilever (both ends fixed, member end 2 released MOMENT Z)
+    //    under uniform load w = -8.0 over L = 4.0:
+    //    V1 = 5*w*L/8 = 20.0, Mz1 = w*L^2/8 = 16.0, V2 = 3*w*L/8 = 12.0, Mz2 = 0.0
+    StressModel* pc = load_from_string(
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0.0 0.0 SUPPORT\n2 4.0 0.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 IZ 1.0e-3\n"
+        "JOINT RELEASES\n2 FORCE X\n"
+        "MEMBER RELEASES\n1 END MOMENT Z\n"
+        "MEMBER LOADS\n1 FORCE Y UNIFORM -8.0\n"
+        "SOLVE\n");
+    CHECK(strcmp(stress_member_get_start_releases(stress_model_get_member(pc, 0)), "") == 0);
+    CHECK(strcmp(stress_member_get_end_releases(stress_model_get_member(pc, 0)), "MZ") == 0);
+    CHECK(stress_solve(pc) == 0);
+    const double* mf12 = stress_model_get_member_forces_12(pc);
+    const double* r6 = stress_model_get_reactions_6(pc);
+    CHECK(approx(mf12[1], 20.0, 1e-6));
+    CHECK(approx(mf12[5], 16.0, 1e-6));
+    CHECK(approx(mf12[7], 12.0, 1e-6));
+    CHECK(approx(mf12[11], 0.0, 1e-9));
+    CHECK(approx(r6[1], 20.0, 1e-6));
+    CHECK(approx(r6[5], 16.0, 1e-6));
+    CHECK(approx(r6[6 + 1], 12.0, 1e-6));
+    CHECK(approx(r6[6 + 5], 0.0, 1e-6));
+    stress_free(pc);
+
+    // 2. Statically determinate 3-hinged portal frame via MEMBER RELEASES at crown
+    //    Supports 1 (0,0) and 4 (6,0) pinned (MOMENT Z); column top 2 (0,4), 3 (6,4).
+    //    Beam 2 (2->3) has START MOMENT Z? No, put crown joint 5 at (3,4), release end of 2->5.
+    StressModel* pf = load_from_string(
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n"
+        "1 0.0 0.0 SUPPORT\n2 0.0 4.0\n3 3.0 4.0\n4 6.0 4.0\n5 6.0 0.0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n3 3 4\n4 4 5\n"
+        "MEMBER PROPERTIES\n1 THRU 4 AX 0.1 IZ 1.0e-3\n"
+        "JOINT RELEASES\n1 MOMENT Z\n5 MOMENT Z\n"
+        "MEMBER RELEASES\n2 END MOMENT Z\n"
+        "JOINT LOADS\n3 FORCE Y -20.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(pf) == 0);
+    mf12 = stress_model_get_member_forces_12(pf);
+    r6 = stress_model_get_reactions_6(pf);
+    // Crown moment at end of member 2 must be zero; V_1 = V_5 = 10.0; H_1 = -H_5 = 30/4 = 7.5
+    CHECK(approx(mf12[1 * 12 + 11], 0.0, 1e-9));
+    CHECK(approx(r6[0], 7.5, 1e-5));
+    CHECK(approx(r6[1], 10.0, 1e-5));
+    CHECK(approx(r6[4 * 6 + 0], -7.5, 1e-5));
+    CHECK(approx(r6[4 * 6 + 1], 10.0, 1e-5));
+
+    // Programmatic C API update
+    CHECK(stress_model_set_member_releases(pf, 1, "FZ", "MZ") == 0);
+    CHECK(strcmp(stress_member_get_start_releases(stress_model_get_member(pf, 1)), "FZ") == 0);
+    CHECK(stress_model_set_member_releases(pf, 1, "BOGUS", NULL) == -1);
+    CHECK(stress_model_get_last_error(pf) == STRESS_ERR_INVALID_ARG);
+    stress_free(pf);
+
+    // 3. Space frame member with BOTH ends released in bending (behaves as pin-ended strut)
+    StressModel* sf = load_from_string(
+        "TYPE SPACE FRAME\nCONSTANTS E 2.0e7 POISSON 0.25\n"
+        "JOINT COOR\n1 0 0 0 SUPPORT\n2 4 0 0 SUPPORT\n3 4 3 0\n"
+        "MEMB INCI\n1 1 3\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AX 0.05 IX 1.0e-3 IY 1.0e-3 IZ 1.0e-3\n"
+        "MEMBER RELEASES\n1 BOTH MOMENT Y Z\n"
+        "JOINT LOADS\n3 FORCE Y -15.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(sf) == 0);
+    mf12 = stress_model_get_member_forces_12(sf);
+    CHECK(approx(mf12[4], 0.0, 1e-9));
+    CHECK(approx(mf12[5], 0.0, 1e-9));
+    CHECK(approx(mf12[10], 0.0, 1e-9));
+    CHECK(approx(mf12[11], 0.0, 1e-9));
+    stress_free(sf);
+
+    // 4. Unstable member release (both ends FORCE X released -> zero pivot in condensation)
+    StressModel* bad_rel = load_from_string(
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0 0 SUPPORT\n2 4 0\n"
+        "MEMB INCI\n1 1 2\n"
+        "MEMBER PROPERTIES\n1 AX 0.1 IZ 1.0e-3\n"
+        "MEMBER RELEASES\n1 BOTH FORCE X\n"
+        "SOLVE\n");
+    CHECK(stress_solve(bad_rel) == -1);
+    CHECK(stress_model_get_last_error(bad_rel) == STRESS_ERR_SINGULAR);
+    stress_free(bad_rel);
+
+    // 5. Global instability at joint due to released mechanism: error message names joint ID
+    StressModel* mech = load_from_string(
+        "TYPE PLANE FRAME XY\nCONSTANTS E 2.0e7\n"
+        "JOINT COOR\n1 0 0 SUPPORT\n2 2 0\n3 4 0 SUPPORT\n"
+        "MEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 THRU 2 AX 0.1 IZ 1.0e-3\n"
+        "MEMBER RELEASES\n1 END MOMENT Z\n2 START MOMENT Z\n"
+        "JOINT LOADS\n2 FORCE Y -5.0\n"
+        "SOLVE\n");
+    CHECK(stress_solve(mech) == -1);
+    CHECK(stress_model_get_last_error(mech) == STRESS_ERR_SINGULAR);
+    CHECK(strstr(stress_model_get_last_error_msg(mech), "joint 2") != NULL);
+    stress_free(mech);
+}
+
+static void test_cuthill_mckee_bandwidth_and_packed_cholesky(void) {
+    // Compare 20-joint chain cantilever in natural order (1..20) vs scrambled order (1,20,2,19,...)
+    const int N = 20;
+    StressModel* nat = stress_create();
+    StressModel* scr = stress_create();
+    CHECK(nat != NULL && scr != NULL);
+    CHECK(stress_model_set_type(nat, "PLANE FRAME") == 0);
+    CHECK(stress_model_set_type(scr, "PLANE FRAME") == 0);
+    CHECK(stress_model_set_E(nat, 2.0e7) == 0);
+    CHECK(stress_model_set_E(scr, 2.0e7) == 0);
+
+    for (int i = 0; i < N; i++) {
+        CHECK(stress_model_add_joint(nat, i + 1, (double)i * 1.0, 0.0, i == 0, NULL) == 0);
+        int idx_map = (i % 2 == 0) ? (i / 2) : (N - 1 - i / 2);
+        CHECK(stress_model_add_joint(scr, idx_map + 1, (double)idx_map * 1.0, 0.0,
+                                     idx_map == 0, NULL) == 0);
+    }
+    for (int i = 1; i < N; i++) {
+        CHECK(stress_model_add_member_3d(nat, i, i, i + 1, 0.1, 0.0, 0.0,
+                                         1.0e-3, 1.0e-3, 1.0e-3, 0.0) == 0);
+        CHECK(stress_model_add_member_3d(scr, i, i, i + 1, 0.1, 0.0, 0.0,
+                                         1.0e-3, 1.0e-3, 1.0e-3, 0.0) == 0);
+    }
+    CHECK(stress_model_add_joint_load_ex(nat, N, 'F', 'Y', -10.0) == 0);
+    CHECK(stress_model_add_joint_load_ex(scr, N, 'F', 'Y', -10.0) == 0);
+
+    CHECK(stress_solve(nat) == 0);
+    CHECK(stress_solve(scr) == 0);
+
+    size_t neq_nat = stress_model_get_num_equations(nat);
+    size_t bw_nat = stress_model_get_half_bandwidth(nat);
+    size_t sz_nat = stress_model_get_banded_size(nat);
+    size_t neq_scr = stress_model_get_num_equations(scr);
+    size_t bw_scr = stress_model_get_half_bandwidth(scr);
+    size_t sz_scr = stress_model_get_banded_size(scr);
+
+    CHECK(neq_nat == (size_t)((N - 1) * 3));
+    CHECK(neq_scr == neq_nat);
+    CHECK(bw_nat == 6);
+    CHECK(bw_scr == bw_nat);
+    CHECK(sz_nat == neq_nat * bw_nat - (bw_nat * (bw_nat - 1)) / 2);
+    CHECK(sz_scr == sz_nat);
+
+    const double* d_nat = stress_model_get_displacements_6(nat);
+    const double* d_scr = stress_model_get_displacements_6(scr);
+    for (int i = 0; i < N; i++) {
+        int jid = stress_joint_get_id(stress_model_get_joint(scr, i));
+        int nat_idx = jid - 1;
+        for (int c = 0; c < 6; c++) {
+            CHECK(approx(d_scr[i * 6 + c], d_nat[nat_idx * 6 + c], 1e-11));
+        }
+    }
+    stress_free(nat);
+    stress_free(scr);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -1525,6 +1683,8 @@ int main(void) {
     test_space_truss_3d_tripod();
     test_space_frame_3d_and_beta_roll();
     test_symmetry_and_elastic_support_springs();
+    test_member_end_releases_condensation();
+    test_cuthill_mckee_bandwidth_and_packed_cholesky();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();
