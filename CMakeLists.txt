@@ -234,3 +234,17 @@ if(STRESS_ENABLE_FUZZER)
         target_link_libraries(fuzz_stress PRIVATE ${MATH_LIBRARY})
     endif()
 endif()
+
+find_package(Doxygen QUIET)
+if(DOXYGEN_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile" _stress_doxyfile_in)
+    set(_stress_doxyfile_out "${CMAKE_CURRENT_BINARY_DIR}/Doxyfile")
+    file(WRITE "${_stress_doxyfile_out}"
+         "${_stress_doxyfile_in}\nOUTPUT_DIRECTORY = \"${CMAKE_CURRENT_BINARY_DIR}/docs\"\nPROJECT_NUMBER = \"${PROJECT_VERSION}\"\n")
+    add_custom_target(docs
+        COMMAND "${DOXYGEN_EXECUTABLE}" "${_stress_doxyfile_out}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Generating API documentation with Doxygen"
+        VERBATIM
+    )
+endif()
