@@ -22,10 +22,10 @@ extern "C" {
 #endif
 
 #define STRESS_VERSION_MAJOR 1
-#define STRESS_VERSION_MINOR 1
+#define STRESS_VERSION_MINOR 2
 #define STRESS_VERSION_PATCH 0
-#define STRESS_VERSION_INT 10100
-#define STRESS_VERSION "1.1.0"
+#define STRESS_VERSION_INT 10200
+#define STRESS_VERSION "1.2.0"
 
 typedef enum StressError {
     STRESS_OK = 0,
