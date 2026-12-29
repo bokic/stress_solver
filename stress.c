@@ -9,6 +9,7 @@
 #include <stdarg.h>
 
 #define MAX_LINE 256
+#define STRESS_DOS_PI 3.141592653589793
 
 struct Joint {
     int id;
@@ -110,6 +111,12 @@ struct StressModel {
     char type[32];
     char plane[8];
 
+    StressLengthUnit base_len, in_len, out_len;
+    StressForceUnit base_force, in_force, out_force;
+    StressAngleUnit base_ang, in_ang, out_ang;
+    int base_units_locked;
+    int out_units_explicit;
+
     size_t num_equations;
     size_t half_bandwidth;
     size_t banded_size;
@@ -194,6 +201,9 @@ StressModel* stress_create(void) {
     }
     model->num_load_cases = 1;
     model->active_case = 0;
+    model->base_len = model->in_len = model->out_len = STRESS_LEN_INCHES;
+    model->base_force = model->in_force = model->out_force = STRESS_FORCE_KIPS;
+    model->base_ang = model->in_ang = model->out_ang = STRESS_ANGLE_DEGREES;
     return model;
 }
 
@@ -265,6 +275,96 @@ static int parse_mload_type(const char* s, char* out_type) {
     if (ci_eq(s, "CONCENTRATED") || ci_eq(s, "CONC")) { *out_type = 'C'; return 0; }
     if (ci_eq(s, "LINEAR") || ci_eq(s, "LINE")) { *out_type = 'L'; return 0; }
     return -1;
+}
+
+static int valid_len_unit(StressLengthUnit u) {
+    return u >= STRESS_LEN_INCHES && u <= STRESS_LEN_METERS;
+}
+
+static int valid_force_unit(StressForceUnit u) {
+    return u >= STRESS_FORCE_LBS && u <= STRESS_FORCE_MTONS;
+}
+
+static int valid_ang_unit(StressAngleUnit u) {
+    return u >= STRESS_ANGLE_DEGREES && u <= STRESS_ANGLE_GRADS;
+}
+
+static double length_unit_factor(StressLengthUnit from, StressLengthUnit to) {
+    if (from == to) return 1.0;
+    if (from == STRESS_LEN_FEET && to == STRESS_LEN_INCHES) return 12.0;
+    if (from == STRESS_LEN_INCHES && to == STRESS_LEN_FEET) return 1.0 / 12.0;
+    if (from == STRESS_LEN_METERS && to == STRESS_LEN_CM) return 100.0;
+    if (from == STRESS_LEN_CM && to == STRESS_LEN_METERS) return 0.01;
+    if (from == STRESS_LEN_FEET && to == STRESS_LEN_METERS) return 0.3048;
+    if (from == STRESS_LEN_METERS && to == STRESS_LEN_FEET) return 1.0 / 0.3048;
+    if (from == STRESS_LEN_INCHES && to == STRESS_LEN_METERS) return 0.0254;
+    if (from == STRESS_LEN_METERS && to == STRESS_LEN_INCHES) return 1.0 / 0.0254;
+    static const double len_cm[4] = {2.54, 30.48, 1.0, 100.0};
+    return len_cm[from] / len_cm[to];
+}
+
+static double force_unit_factor(StressForceUnit from, StressForceUnit to) {
+    if (from == to) return 1.0;
+    if (from == STRESS_FORCE_MTONS && to == STRESS_FORCE_KG) return 1000.0;
+    if (from == STRESS_FORCE_KG && to == STRESS_FORCE_MTONS) return 0.001;
+    if (from == STRESS_FORCE_TONS && to == STRESS_FORCE_KIPS) return 2.0;
+    if (from == STRESS_FORCE_KIPS && to == STRESS_FORCE_TONS) return 0.5;
+    if (from == STRESS_FORCE_MTONS && to == STRESS_FORCE_TONS) return 1.1025;
+    if (from == STRESS_FORCE_TONS && to == STRESS_FORCE_MTONS) return 1.0 / 1.1025;
+    static const double force_lbs[5] = {1.0, 1000.0, 2000.0, 2.205, 2205.0};
+    return force_lbs[from] / force_lbs[to];
+}
+
+static double angle_unit_factor(StressAngleUnit from, StressAngleUnit to) {
+    if (from == to) return 1.0;
+    return (from == STRESS_ANGLE_GRADS) ? 0.9 : (10.0 / 9.0);
+}
+
+static double pow_int(double base, int exp) {
+    if (exp == 0) return 1.0;
+    int neg = (exp < 0);
+    int n = neg ? -exp : exp;
+    double res = 1.0;
+    for (int i = 0; i < n; i++) res *= base;
+    return neg ? (1.0 / res) : res;
+}
+
+double stress_convert_value(
+    double val, int len_exp, int force_exp, StressDimMode mode,
+    StressLengthUnit from_len, StressForceUnit from_force, StressAngleUnit from_ang,
+    StressLengthUnit to_len, StressForceUnit to_force, StressAngleUnit to_ang) {
+    if (!isfinite(val)) return val;
+    if (!valid_len_unit(from_len) || !valid_len_unit(to_len) ||
+        !valid_force_unit(from_force) || !valid_force_unit(to_force) ||
+        !valid_ang_unit(from_ang) || !valid_ang_unit(to_ang)) {
+        return NAN;
+    }
+    if (mode == STRESS_DIM_ANGLE) {
+        return val * angle_unit_factor(from_ang, to_ang);
+    }
+    double l_fac = pow_int(length_unit_factor(from_len, to_len), len_exp);
+    double f_fac = pow_int(force_unit_factor(from_force, to_force), force_exp);
+    if (mode == STRESS_DIM_L_OVER_F) return val * (l_fac / f_fac);
+    if (mode == STRESS_DIM_F_OVER_L) return val * (f_fac / l_fac);
+    if (mode == STRESS_DIM_L_TIMES_F) return val * l_fac * f_fac;
+    return NAN;
+}
+
+static void lock_base_units(StressModel* model) {
+    if (model) model->base_units_locked = 1;
+}
+
+static double in_to_base(const StressModel* model, double val, int a, int b, StressDimMode mode) {
+    if (!model || !isfinite(val)) return val;
+    if (mode == STRESS_DIM_ANGLE) {
+        return (model->in_ang == STRESS_ANGLE_DEGREES)
+                   ? val
+                   : val * angle_unit_factor(model->in_ang, STRESS_ANGLE_DEGREES);
+    }
+    if (model->in_len == model->base_len && model->in_force == model->base_force) return val;
+    return stress_convert_value(val, a, b, mode,
+                                model->in_len, model->in_force, model->in_ang,
+                                model->base_len, model->base_force, STRESS_ANGLE_DEGREES);
 }
 
 static void clear_error(StressModel* model) {
@@ -356,6 +456,11 @@ static void reset_model(StressModel* model) {
     model->has_density = 0;
     model->type[0] = '\0';
     snprintf(model->plane, sizeof(model->plane), "XY");
+    model->base_len = model->in_len = model->out_len = STRESS_LEN_INCHES;
+    model->base_force = model->in_force = model->out_force = STRESS_FORCE_KIPS;
+    model->base_ang = model->in_ang = model->out_ang = STRESS_ANGLE_DEGREES;
+    model->base_units_locked = 0;
+    model->out_units_explicit = 0;
 }
 
 typedef struct {
@@ -703,6 +808,16 @@ static int parse_constants_line(StressModel* model, const char* p, int line_no,
             set_error(model, STRESS_ERR_MATERIAL, "Invalid Poisson ratio %g", val);
             return -1;
         }
+        lock_base_units(model);
+        if (kind == 'E' || kind == 'G') {
+            val = in_to_base(model, val, 2, 1, STRESS_DIM_F_OVER_L);
+        } else if (kind == 'D') {
+            val = in_to_base(model, val, 3, 1, STRESS_DIM_F_OVER_L);
+        }
+        if (!isfinite(val)) {
+            set_error(model, STRESS_ERR_MATERIAL, "Overflow converting constant on line %d", line_no);
+            return -1;
+        }
 
         ConstRule cr = {.kind = kind, .val = val, .is_all = 0,
                         .span_offset = *num_spans, .span_count = 0};
@@ -861,6 +976,531 @@ static int add_load_case_internal(StressModel* model, const char* title) {
     return 0;
 }
 
+int stress_section_girder(double bt, double tt, double hw, double tw,
+                          double bb, double tb, StressSectionProps* out) {
+    if (!out || !isfinite(bt) || !isfinite(tt) || !isfinite(hw) ||
+        !isfinite(tw) || !isfinite(bb) || !isfinite(tb) ||
+        bt < 0.0 || tt < 0.0 || hw <= 0.0 || tw <= 0.0 || bb < 0.0 || tb < 0.0) {
+        return -1;
+    }
+    double at = bt * tt;
+    double aw = tw * hw;
+    double ab = bb * tb;
+    double ax = at + aw + ab;
+    if (ax <= 0.0) return -1;
+    double y_bar = (at * (0.5 * tt) + aw * (tt + 0.5 * hw) + ab * (tt + hw + 0.5 * tb)) / ax;
+    double dt = y_bar - 0.5 * tt;
+    double dw = y_bar - tt - 0.5 * hw;
+    double db = y_bar - tt - hw - 0.5 * tb;
+    double iz = (bt * tt * tt * tt / 12.0 + at * dt * dt) +
+                (tw * hw * hw * hw / 12.0 + aw * dw * dw) +
+                (bb * tb * tb * tb / 12.0 + ab * db * db);
+    double iy = (tt * bt * bt * bt + hw * tw * tw * tw + tb * bb * bb * bb) / 12.0;
+    memset(out, 0, sizeof(*out));
+    out->ax = ax;
+    out->iz = iz;
+    out->iy = iy;
+    out->ix = iy + iz;
+    out->y_bar = y_bar;
+    out->x_bar = 0.0;
+    return 0;
+}
+
+int stress_section_channel(double bt, double tt, double hw, double tw,
+                           double bb, double tb, StressSectionProps* out) {
+    if (!out || !isfinite(bt) || !isfinite(tt) || !isfinite(hw) ||
+        !isfinite(tw) || !isfinite(bb) || !isfinite(tb) ||
+        bt < 0.0 || tt < 0.0 || hw <= 0.0 || tw <= 0.0 || bb < 0.0 || tb < 0.0) {
+        return -1;
+    }
+    double a[3] = {bt * tt, tw * hw, bb * tb};
+    double ax = a[0] + a[1] + a[2];
+    if (ax <= 0.0) return -1;
+    double x[3] = {0.5 * bt, 0.5 * tw, 0.5 * bb};
+    double y[3] = {0.5 * tt, tt + 0.5 * hw, tt + hw + 0.5 * tb};
+    double iz_loc[3] = {bt * tt * tt * tt / 12.0, tw * hw * hw * hw / 12.0, bb * tb * tb * tb / 12.0};
+    double iy_loc[3] = {tt * bt * bt * bt / 12.0, hw * tw * tw * tw / 12.0, tb * bb * bb * bb / 12.0};
+    double x_bar = (a[0] * x[0] + a[1] * x[1] + a[2] * x[2]) / ax;
+    double y_bar = (a[0] * y[0] + a[1] * y[1] + a[2] * y[2]) / ax;
+    double iz = 0.0, iy = 0.0;
+    for (int i = 0; i < 3; i++) {
+        double dx = x[i] - x_bar;
+        double dy = y[i] - y_bar;
+        iz += iz_loc[i] + a[i] * dy * dy;
+        iy += iy_loc[i] + a[i] * dx * dx;
+    }
+    memset(out, 0, sizeof(*out));
+    out->ax = ax;
+    out->iz = iz;
+    out->iy = iy;
+    out->ix = iy + iz;
+    out->x_bar = x_bar;
+    out->y_bar = y_bar;
+    return 0;
+}
+
+int stress_section_angle(double la, double lb, double t, StressSectionProps* out) {
+    if (!out || !isfinite(la) || !isfinite(lb) || !isfinite(t) ||
+        t <= 0.0 || la <= t || lb <= t) {
+        return -1;
+    }
+    double a1 = la * t;
+    double x1 = 0.5 * t;
+    double y1 = 0.5 * la;
+    double iz1 = t * la * la * la / 12.0;
+    double iy1 = la * t * t * t / 12.0;
+
+    double w2 = lb - t;
+    double a2 = w2 * t;
+    double x2 = t + 0.5 * w2;
+    double y2 = 0.5 * t;
+    double iz2 = w2 * t * t * t / 12.0;
+    double iy2 = t * w2 * w2 * w2 / 12.0;
+
+    double ax = a1 + a2;
+    double x_bar = (a1 * x1 + a2 * x2) / ax;
+    double y_bar = (a1 * y1 + a2 * y2) / ax;
+    double iz = (iz1 + a1 * (y1 - y_bar) * (y1 - y_bar)) +
+                (iz2 + a2 * (y2 - y_bar) * (y2 - y_bar));
+    double iy = (iy1 + a1 * (x1 - x_bar) * (x1 - x_bar)) +
+                (iy2 + a2 * (x2 - x_bar) * (x2 - x_bar));
+    memset(out, 0, sizeof(*out));
+    out->ax = ax;
+    out->iz = iz;
+    out->iy = iy;
+    out->ix = iy + iz;
+    out->x_bar = x_bar;
+    out->y_bar = y_bar;
+    return 0;
+}
+
+typedef struct {
+    const char* name;
+    const char* series;
+    double nom_depth;
+    double weight_plf;
+    double d;
+    double y_top;
+    double ax;
+    double ix;
+    double iy;
+    double iz;
+} AiscShape;
+
+static const AiscShape k_aisc_shapes[] = {
+    /* W shapes */
+    {"W8X18",   "W",  8,  18,   8.14, 4.070,  5.26,  0.172,  7.97,   61.9},
+    {"W8X24",   "W",  8,  24,   7.93, 3.965,  7.08,  0.346, 18.3,    82.7},
+    {"W8X31",   "W",  8,  31,   8.00, 4.000,  9.13,  0.536, 37.1,   110.0},
+    {"W8X48",   "W",  8,  48,   8.50, 4.250, 14.1,   1.96,  60.9,   184.0},
+    {"W8X67",   "W",  8,  67,   9.00, 4.500, 19.7,   5.06,  88.6,   272.0},
+    {"W10X22",  "W", 10,  22,  10.17, 5.085,  6.49,  0.239, 11.4,   118.0},
+    {"W10X33",  "W", 10,  33,   9.73, 4.865,  9.71,  0.583, 36.6,   171.0},
+    {"W10X45",  "W", 10,  45,  10.10, 5.050, 13.3,   1.51,  53.4,   248.0},
+    {"W10X49",  "W", 10,  49,   9.98, 4.990, 14.4,   1.39,  93.4,   272.0},
+    {"W10X68",  "W", 10,  68,  10.40, 5.200, 20.0,   3.56, 134.0,   394.0},
+    {"W10X88",  "W", 10,  88,  10.84, 5.420, 25.9,   7.53, 179.0,   534.0},
+    {"W12X26",  "W", 12,  26,  12.22, 6.110,  7.65,  0.300, 17.3,   204.0},
+    {"W12X40",  "W", 12,  40,  11.94, 5.970, 11.7,   0.906, 44.1,   307.0},
+    {"W12X50",  "W", 12,  50,  12.19, 6.095, 14.6,   1.71,  56.3,   391.0},
+    {"W12X53",  "W", 12,  53,  12.06, 6.030, 15.6,   1.58,  95.8,   425.0},
+    {"W12X65",  "W", 12,  65,  12.12, 6.060, 19.1,   2.18, 174.0,   533.0},
+    {"W12X79",  "W", 12,  79,  12.38, 6.190, 23.2,   3.84, 216.0,   662.0},
+    {"W12X96",  "W", 12,  96,  12.71, 6.355, 28.2,   6.85, 270.0,   833.0},
+    {"W12X120", "W", 12, 120,  13.12, 6.560, 35.3,  12.9,  345.0,  1070.0},
+    {"W14X22",  "W", 14,  22,  13.74, 6.870,  6.49,  0.208,  7.00,  199.0},
+    {"W14X30",  "W", 14,  30,  13.84, 6.920,  8.85,  0.380, 19.6,   291.0},
+    {"W14X48",  "W", 14,  48,  13.79, 6.895, 14.1,   1.45,  51.4,   484.0},
+    {"W14X61",  "W", 14,  61,  13.89, 6.945, 17.9,   2.19, 107.0,   640.0},
+    {"W14X82",  "W", 14,  82,  14.31, 7.155, 24.0,   5.07, 148.0,   881.0},
+    {"W14X90",  "W", 14,  90,  14.02, 7.010, 26.5,   4.06, 362.0,   999.0},
+    {"W14X120", "W", 14, 120,  14.48, 7.240, 35.3,   9.37, 495.0,  1380.0},
+    {"W14X145", "W", 14, 145,  14.78, 7.390, 42.7,  15.2,  677.0,  1710.0},
+    {"W14X211", "W", 14, 211,  15.72, 7.860, 62.0,  44.6, 1030.0,  2660.0},
+    {"W16X26",  "W", 16,  26,  15.69, 7.845,  7.68,  0.262,  9.59,  301.0},
+    {"W16X36",  "W", 16,  36,  15.86, 7.930, 10.6,   0.545, 24.5,   448.0},
+    {"W16X50",  "W", 16,  50,  16.26, 8.130, 14.7,   1.52,  37.2,   659.0},
+    {"W16X67",  "W", 16,  67,  16.33, 8.165, 19.7,   2.39, 119.0,   954.0},
+    {"W18X35",  "W", 18,  35,  17.70, 8.850, 10.3,   0.506, 15.3,   510.0},
+    {"W18X50",  "W", 18,  50,  17.99, 8.995, 14.7,   1.24,  40.1,   800.0},
+    {"W18X76",  "W", 18,  76,  18.21, 9.105, 22.3,   2.83, 152.0,  1330.0},
+    {"W18X106", "W", 18, 106,  18.73, 9.365, 31.1,   7.48, 220.0,  1910.0},
+    {"W21X44",  "W", 21,  44,  20.66,10.330, 13.0,   0.770, 20.7,   843.0},
+    {"W21X62",  "W", 21,  62,  20.99,10.495, 18.3,   1.83,  57.5,  1330.0},
+    {"W21X93",  "W", 21,  93,  21.62,10.810, 27.3,   6.03,  92.9,  2070.0},
+    {"W24X55",  "W", 24,  55,  23.57,11.785, 16.2,   1.18,  29.1,  1350.0},
+    {"W24X68",  "W", 24,  68,  23.73,11.865, 20.1,   1.87,  70.4,  1830.0},
+    {"W24X76",  "W", 24,  76,  23.92,11.960, 22.4,   2.68,  82.5,  2100.0},
+    {"W24X104", "W", 24, 104,  24.06,12.030, 30.6,   4.72, 259.0,  3100.0},
+    {"W27X84",  "W", 27,  84,  26.71,13.355, 24.8,   2.81, 106.0,  2850.0},
+    {"W27X94",  "W", 27,  94,  26.92,13.460, 27.7,   4.03, 124.0,  3270.0},
+    {"W27X114", "W", 27, 114,  27.29,13.645, 33.5,   7.33, 159.0,  4080.0},
+    {"W30X99",  "W", 30,  99,  29.65,14.825, 29.1,   3.77, 128.0,  3990.0},
+    {"W30X108", "W", 30, 108,  29.83,14.915, 31.7,   4.99, 146.0,  4470.0},
+    {"W30X132", "W", 30, 132,  30.31,15.155, 38.9,   9.72, 196.0,  5770.0},
+    {"W33X118", "W", 33, 118,  32.86,16.430, 34.7,   5.30, 187.0,  5900.0},
+    {"W33X130", "W", 33, 130,  33.09,16.545, 38.3,   7.37, 218.0,  6710.0},
+    {"W33X152", "W", 33, 152,  33.49,16.745, 44.7,  12.4,  273.0,  8160.0},
+    {"W36X135", "W", 36, 135,  35.55,17.775, 39.7,   7.00, 225.0,  7800.0},
+    {"W36X150", "W", 36, 150,  35.85,17.925, 44.2,  10.1,  270.0,  9040.0},
+    {"W36X230", "W", 36, 230,  35.90,17.950, 67.6,  28.6,  940.0, 15000.0},
+    {"W36X300", "W", 36, 300,  36.74,18.370, 88.3,  64.2, 1300.0, 20300.0},
+    /* M shapes */
+    {"M5X18.9", "M",  5,  18.9,  5.00, 2.500,  5.55,  0.351,  7.86,   24.1},
+    {"M6X4.4",  "M",  6,   4.4,  6.00, 3.000,  1.29,  0.017,  0.390,   7.20},
+    {"M6X20",   "M",  6,  20.0,  6.00, 3.000,  5.89,  0.371, 12.9,    39.0},
+    {"M8X6.5",  "M",  8,   6.5,  8.00, 4.000,  1.92,  0.041,  0.943,  18.5},
+    {"M10X9",   "M", 10,   9.0, 10.00, 5.000,  2.65,  0.064,  1.45,   38.8},
+    {"M12X11.8", "M", 12, 11.8, 12.00, 6.000,  3.47,  0.097,  2.36,   71.9},
+    /* S shapes */
+    {"S6X12.5", "S",  6,  12.5,  6.00, 3.000,  3.67,  0.168,  1.82,   22.1},
+    {"S8X18.4", "S",  8,  18.4,  8.00, 4.000,  5.41,  0.336,  3.73,   57.6},
+    {"S10X25.4","S", 10,  25.4, 10.00, 5.000,  7.46,  0.604,  6.79,  124.0},
+    {"S10X35",  "S", 10,  35.0, 10.00, 5.000, 10.3,   1.29,   8.36,  147.0},
+    {"S12X31.8","S", 12,  31.8, 12.00, 6.000,  9.35,  0.901,  9.36,  218.0},
+    {"S12X35",  "S", 12,  35.0, 12.00, 6.000, 10.3,   1.08,   9.87,  229.0},
+    {"S12X50",  "S", 12,  50.0, 12.00, 6.000, 14.7,   2.82,  15.7,   305.0},
+    {"S15X42.9","S", 15,  42.9, 15.00, 7.500, 12.6,   1.54,  14.4,   447.0},
+    {"S15X50",  "S", 15,  50.0, 15.00, 7.500, 14.7,   2.12,  15.7,   486.0},
+    {"S18X54.7","S", 18,  54.7, 18.00, 9.000, 16.1,   2.37,  20.8,   804.0},
+    {"S18X70",  "S", 18,  70.0, 18.00, 9.000, 20.6,   4.15,  24.1,   926.0},
+    {"S20X66",  "S", 20,  66.0, 20.00,10.000, 19.4,   3.58,  27.7,  1190.0},
+    {"S20X96",  "S", 20,  96.0, 20.00,10.000, 28.2,   8.35,  50.2,  1670.0},
+    {"S24X80",  "S", 24,  80.0, 24.00,12.000, 23.5,   4.91,  42.2,  2100.0},
+    {"S24X100", "S", 24, 100.0, 24.00,12.000, 29.4,   7.58,  47.7,  2390.0},
+    /* HP shapes */
+    {"HP8X36",  "HP", 8,  36,   8.02, 4.010, 10.6,   0.774, 37.2,   119.0},
+    {"HP10X42", "HP",10,  42,   9.70, 4.850, 12.4,   0.811, 71.7,   210.0},
+    {"HP10X57", "HP",10,  57,   9.99, 4.995, 16.8,   1.97, 101.0,   294.0},
+    {"HP12X53", "HP",12,  53,  11.78, 5.890, 15.5,   1.12, 127.0,   393.0},
+    {"HP12X74", "HP",12,  74,  12.13, 6.065, 21.8,   2.98, 186.0,   569.0},
+    {"HP14X73", "HP",14,  73,  13.61, 6.805, 21.4,   2.01, 261.0,   729.0},
+    {"HP14X89", "HP",14,  89,  13.83, 6.915, 26.1,   3.52, 326.0,   904.0},
+    {"HP14X117","HP",14, 117,  14.21, 7.105, 34.4,   8.02, 443.0,  1220.0},
+    /* C shapes */
+    {"C6X8.2",  "C",  6,   8.2,  6.00, 3.000,  2.40,  0.074,  0.693,  13.1},
+    {"C6X13",   "C",  6,  13.0,  6.00, 3.000,  3.83,  0.237,  1.05,   17.4},
+    {"C8X11.5", "C",  8,  11.5,  8.00, 4.000,  3.38,  0.130,  1.32,   32.6},
+    {"C8X18.75","C",  8,  18.75, 8.00, 4.000,  5.51,  0.436,  1.98,   44.0},
+    {"C10X15.3","C", 10,  15.3, 10.00, 5.000,  4.49,  0.209,  2.28,   67.4},
+    {"C10X25",  "C", 10,  25.0, 10.00, 5.000,  7.35,  0.690,  3.36,   91.2},
+    {"C10X30",  "C", 10,  30.0, 10.00, 5.000,  8.82,  1.22,   3.94,  103.0},
+    {"C12X20.7","C", 12,  20.7, 12.00, 6.000,  6.09,  0.371,  3.88,  129.0},
+    {"C12X25",  "C", 12,  25.0, 12.00, 6.000,  7.35,  0.541,  4.47,  144.0},
+    {"C12X30",  "C", 12,  30.0, 12.00, 6.000,  8.82,  0.865,  5.14,  162.0},
+    {"C15X33.9","C", 15,  33.9, 15.00, 7.500,  9.96,  1.01,   8.13,  315.0},
+    {"C15X40",  "C", 15,  40.0, 15.00, 7.500, 11.8,   1.46,   9.23,  349.0},
+    {"C15X50",  "C", 15,  50.0, 15.00, 7.500, 14.7,   2.66,  11.0,   404.0},
+    /* MC shapes */
+    {"MC6X15.3","MC", 6,  15.3,  6.00, 3.000,  4.50,  0.220,  4.97,   25.4},
+    {"MC8X20",  "MC", 8,  20.0,  8.00, 4.000,  5.88,  0.415,  4.47,   54.5},
+    {"MC10X22", "MC",10,  22.0, 10.00, 5.000,  6.45,  0.354,  6.10,  103.0},
+    {"MC10X28.5","MC",10, 28.5, 10.00, 5.000,  8.37,  0.659, 11.4,   127.0},
+    {"MC12X31", "MC",12,  31.0, 12.00, 6.000,  9.12,  0.692, 11.3,   203.0},
+    {"MC12X45", "MC",12,  45.0, 12.00, 6.000, 13.2,   1.79,  15.8,   252.0},
+    {"MC18X42.7","MC",18, 42.7, 18.00, 9.000, 12.6,   1.23,  14.4,   554.0},
+    {"MC18X58", "MC",18,  58.0, 18.00, 9.000, 17.1,   2.83,  17.8,   676.0},
+    /* L shapes (d = long leg, y_top = d - y_bar) */
+    {"L3X3X1/4",    "L", 3,  4.9,  3.0, 2.158, 1.44, 0.031,  1.24,  1.24},
+    {"L3X3X3/8",    "L", 3,  7.2,  3.0, 2.112, 2.11, 0.101,  1.76,  1.76},
+    {"L3X3X1/2",    "L", 3,  9.4,  3.0, 2.068, 2.75, 0.233,  2.22,  2.22},
+    {"L4X4X1/4",    "L", 4,  6.6,  4.0, 2.910, 1.94, 0.042,  3.04,  3.04},
+    {"L4X4X3/8",    "L", 4,  9.8,  4.0, 2.860, 2.86, 0.136,  4.36,  4.36},
+    {"L4X4X1/2",    "L", 4, 12.8,  4.0, 2.820, 3.75, 0.317,  5.56,  5.56},
+    {"L4X3X1/4",    "L", 4,  5.8,  4.0, 2.760, 1.69, 0.036,  1.36,  2.77},
+    {"L4X3X3/8",    "L", 4,  8.5,  4.0, 2.720, 2.48, 0.119,  1.92,  3.96},
+    {"L4X3X1/2",    "L", 4, 11.1,  4.0, 2.670, 3.25, 0.275,  2.42,  5.05},
+    {"L5X5X1/2",    "L", 5, 16.2,  5.0, 3.570, 4.75, 0.400, 11.3,  11.3},
+    {"L5X3.5X3/8",  "L", 5, 10.4,  5.0, 3.390, 3.05, 0.145,  3.18,  7.78},
+    {"L5X3.5X1/2",  "L", 5, 13.6,  5.0, 3.340, 4.00, 0.338,  4.05,  9.99},
+    {"L6X6X1/2",    "L", 6, 19.6,  6.0, 4.320, 5.75, 0.483, 19.9,  19.9},
+    {"L6X6X3/4",    "L", 6, 28.7,  6.0, 4.220, 8.44, 1.61,  28.2,  28.2},
+    {"L6X4X3/8",    "L", 6, 12.3,  6.0, 4.060, 3.61, 0.171,  4.90, 13.5},
+    {"L6X4X1/2",    "L", 6, 16.2,  6.0, 4.010, 4.75, 0.400,  6.27, 17.4},
+    {"L6X4X3/4",    "L", 6, 23.6,  6.0, 3.920, 6.94, 1.33,   8.68, 24.5},
+    {"L8X8X3/4",    "L", 8, 38.9,  8.0, 5.720, 11.4, 2.17,  69.7,  69.7},
+    {"L8X6X1/2",    "L", 8, 23.0,  8.0, 5.530,  6.75, 0.567, 21.7,  44.3},
+    {"L8X6X3/4",    "L", 8, 33.8,  8.0, 5.440,  9.94, 1.89,  30.8,  63.4},
+    {"L8X6X1",      "L", 8, 44.2,  8.0, 5.350, 13.0,  4.40,  38.8,  80.8}
+};
+
+static int parse_frac_double(const char* s, double* out) {
+    if (!s || !*s) return -1;
+    const char* dash = strchr(s, '-');
+    const char* slash = strchr(s, '/');
+    char* ep = NULL;
+    if (dash && slash && dash < slash && dash > s) {
+        double whole = strtod(s, &ep);
+        if (ep != dash) return -1;
+        double num = strtod(dash + 1, &ep);
+        if (ep != slash) return -1;
+        double den = strtod(slash + 1, &ep);
+        if (ep == slash + 1 || *ep != '\0' || den == 0.0) return -1;
+        double v = whole + (whole < 0.0 ? -num / den : num / den);
+        if (!isfinite(v)) return -1;
+        *out = v;
+        return 0;
+    }
+    if (slash && slash > s) {
+        double num = strtod(s, &ep);
+        if (ep != slash) return -1;
+        double den = strtod(slash + 1, &ep);
+        if (ep == slash + 1 || *ep != '\0' || den == 0.0) return -1;
+        double v = num / den;
+        if (!isfinite(v)) return -1;
+        *out = v;
+        return 0;
+    }
+    double v = strtod(s, &ep);
+    if (ep == s || *ep != '\0' || !isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
+
+static void normalize_aisc_name(const char* src, char* dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < cap; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (isspace(ch)) {
+            if (j > 0 && dst[j - 1] != 'X') dst[j++] = 'X';
+        } else {
+            dst[j++] = (char)toupper(ch);
+        }
+    }
+    while (j > 0 && dst[j - 1] == 'X') j--;
+    dst[j] = '\0';
+}
+
+static int parse_aisc_designation(const char* raw, char* out_series, size_t ser_cap,
+                                  double vals[3], int* out_nvals) {
+    char norm[64];
+    normalize_aisc_name(raw, norm, sizeof(norm));
+    size_t i = 0;
+    size_t slen = 0;
+    while (norm[i] && isalpha((unsigned char)norm[i]) && norm[i] != 'X') {
+        if (slen + 1 < ser_cap) out_series[slen++] = norm[i];
+        i++;
+    }
+    out_series[slen] = '\0';
+    if (slen == 0) return -1;
+    if (norm[i] == 'X') i++;
+    int nvals = 0;
+    while (norm[i] && nvals < 3) {
+        char part[32];
+        size_t plen = 0;
+        while (norm[i] && norm[i] != 'X') {
+            if (plen + 1 < sizeof(part)) part[plen++] = norm[i];
+            i++;
+        }
+        part[plen] = '\0';
+        if (parse_frac_double(part, &vals[nvals]) != 0) return -1;
+        nvals++;
+        if (norm[i] == 'X') i++;
+    }
+    if (norm[i] != '\0' || nvals == 0) return -1;
+    *out_nvals = nvals;
+    return 0;
+}
+
+static const AiscShape* find_aisc_shape(const char* designation) {
+    if (!designation) return NULL;
+    char norm_in[64];
+    normalize_aisc_name(designation, norm_in, sizeof(norm_in));
+    size_t n_shapes = sizeof(k_aisc_shapes) / sizeof(k_aisc_shapes[0]);
+    for (size_t i = 0; i < n_shapes; i++) {
+        if (strcmp(norm_in, k_aisc_shapes[i].name) == 0) return &k_aisc_shapes[i];
+    }
+    char ser[16];
+    double v[3] = {0};
+    int nv = 0;
+    if (parse_aisc_designation(designation, ser, sizeof(ser), v, &nv) != 0) return NULL;
+    for (size_t i = 0; i < n_shapes; i++) {
+        const AiscShape* sh = &k_aisc_shapes[i];
+        if (strcmp(ser, sh->series) != 0) continue;
+        if (nv == 2 && fabs(v[0] - sh->nom_depth) < 1e-6 &&
+            fabs(v[1] - sh->weight_plf) < 0.05) {
+            return sh;
+        }
+        if (nv == 3) {
+            char tser[16];
+            double tv[3] = {0};
+            int tnv = 0;
+            if (parse_aisc_designation(sh->name, tser, sizeof(tser), tv, &tnv) == 0 &&
+                tnv == 3 && fabs(v[0] - tv[0]) < 1e-6 &&
+                fabs(v[1] - tv[1]) < 1e-6 && fabs(v[2] - tv[2]) < 1e-6) {
+                return sh;
+            }
+        }
+    }
+    return NULL;
+}
+
+int stress_section_aisc(const char* designation, double bt, double tt, double bb, double tb,
+                        StressLengthUnit len_unit, StressSectionProps* out) {
+    if (!designation || !out || !valid_len_unit(len_unit) ||
+        !isfinite(bt) || !isfinite(tt) || !isfinite(bb) || !isfinite(tb) ||
+        bt < 0.0 || tt < 0.0 || bb < 0.0 || tb < 0.0) {
+        return -1;
+    }
+    const AiscShape* sh = find_aisc_shape(designation);
+    if (!sh) return -1;
+
+    double f_in = length_unit_factor(len_unit, STRESS_LEN_INCHES);
+    double bt_in = bt * f_in, tt_in = tt * f_in;
+    double bb_in = bb * f_in, tb_in = tb * f_in;
+
+    double at = bt_in * tt_in;
+    double a0 = sh->ax;
+    double ab = bb_in * tb_in;
+    double ax_in = at + a0 + ab;
+
+    double yt = 0.5 * tt_in;
+    double y0 = tt_in + sh->y_top;
+    double yb = tt_in + sh->d + 0.5 * tb_in;
+    double y_bar_in = (at * yt + a0 * y0 + ab * yb) / ax_in;
+
+    double izt = bt_in * tt_in * tt_in * tt_in / 12.0;
+    double izb = bb_in * tb_in * tb_in * tb_in / 12.0;
+    double iz_in = (izt + at * (y_bar_in - yt) * (y_bar_in - yt)) +
+                   (sh->iz + a0 * (y_bar_in - y0) * (y_bar_in - y0)) +
+                   (izb + ab * (y_bar_in - yb) * (y_bar_in - yb));
+    double iy_in = sh->iy + (tt_in * bt_in * bt_in * bt_in + tb_in * bb_in * bb_in * bb_in) / 12.0;
+    double ix_in = sh->ix + (bt_in * tt_in * tt_in * tt_in + bb_in * tb_in * tb_in * tb_in) / 3.0;
+
+    double f_u = length_unit_factor(STRESS_LEN_INCHES, len_unit);
+    double f_u2 = f_u * f_u;
+    double f_u4 = f_u2 * f_u2;
+    memset(out, 0, sizeof(*out));
+    out->ax = ax_in * f_u2;
+    out->ix = ix_in * f_u4;
+    out->iy = iy_in * f_u4;
+    out->iz = iz_in * f_u4;
+    out->y_bar = y_bar_in * f_u;
+    out->x_bar = 0.0;
+    return 0;
+}
+
+static int parse_units_line(StressModel* model, const char* p, int line_no, int default_kind) {
+    /* default_kind: 0 = UNITS (both in & out unless specified), 1 = INPUT, 2 = OUTPUT */
+    int target = default_kind;
+    int has_len = 0, has_force = 0, has_ang = 0;
+    StressLengthUnit len_u = model->in_len;
+    StressForceUnit force_u = model->in_force;
+    StressAngleUnit ang_u = model->in_ang;
+    char tok[64];
+    int count = 0;
+    while (next_token(&p, tok, sizeof(tok))) {
+        count++;
+        if (ci_prefix4(tok, "INPU")) { target = 1; continue; }
+        if (ci_prefix4(tok, "OUTP")) { target = 2; continue; }
+        if (ci_prefix4(tok, "INCH") || ci_eq(tok, "IN")) {
+            len_u = STRESS_LEN_INCHES; has_len = 1;
+        } else if (ci_eq(tok, "FEET") || ci_eq(tok, "FOOT") || ci_eq(tok, "FT")) {
+            len_u = STRESS_LEN_FEET; has_len = 1;
+        } else if (ci_eq(tok, "CM") || ci_prefix4(tok, "CENT")) {
+            len_u = STRESS_LEN_CM; has_len = 1;
+        } else if (ci_prefix4(tok, "METE") || ci_eq(tok, "M")) {
+            len_u = STRESS_LEN_METERS; has_len = 1;
+        } else if (ci_eq(tok, "LBS") || ci_eq(tok, "LB") || ci_prefix4(tok, "POUN")) {
+            force_u = STRESS_FORCE_LBS; has_force = 1;
+        } else if (ci_eq(tok, "KIPS") || ci_eq(tok, "KIP") || ci_eq(tok, "K")) {
+            force_u = STRESS_FORCE_KIPS; has_force = 1;
+        } else if (ci_eq(tok, "TONS") || ci_eq(tok, "TON")) {
+            force_u = STRESS_FORCE_TONS; has_force = 1;
+        } else if (ci_eq(tok, "KG") || ci_eq(tok, "KGF") || ci_prefix4(tok, "KILO")) {
+            force_u = STRESS_FORCE_KG; has_force = 1;
+        } else if (ci_prefix4(tok, "MTON") || ci_prefix4(tok, "METR")) {
+            if (ci_prefix4(tok, "METR")) {
+                char nxt[64];
+                if (peek_const_token(p, nxt, sizeof(nxt)) &&
+                    (ci_eq(nxt, "TONS") || ci_eq(nxt, "TON"))) {
+                    next_token(&p, nxt, sizeof(nxt));
+                }
+            }
+            force_u = STRESS_FORCE_MTONS; has_force = 1;
+        } else if (ci_prefix4(tok, "DEGR") || ci_eq(tok, "DEG")) {
+            ang_u = STRESS_ANGLE_DEGREES; has_ang = 1;
+        } else if (ci_prefix4(tok, "GRAD")) {
+            ang_u = STRESS_ANGLE_GRADS; has_ang = 1;
+        } else {
+            set_error(model, STRESS_ERR_SYNTAX,
+                      "Unrecognized unit '%s' on line %d", tok, line_no);
+            return -1;
+        }
+    }
+    if (count == 0) return 0;
+    if (target == 2) {
+        if (has_len) model->out_len = len_u;
+        if (has_force) model->out_force = force_u;
+        if (has_ang) model->out_ang = ang_u;
+        model->out_units_explicit = 1;
+    } else {
+        if (has_len) model->in_len = len_u;
+        if (has_force) model->in_force = force_u;
+        if (has_ang) model->in_ang = ang_u;
+        if (!model->base_units_locked) {
+            if (has_len) model->base_len = len_u;
+            if (has_force) model->base_force = force_u;
+            if (has_ang) model->base_ang = ang_u;
+            model->base_units_locked = 1;
+        }
+        if (target == 0 && !model->out_units_explicit) {
+            if (has_len) model->out_len = len_u;
+            if (has_force) model->out_force = force_u;
+            if (has_ang) model->out_ang = ang_u;
+        }
+    }
+    return 0;
+}
+
+static int convert_member_load_to_base(const StressModel* model, MemberLoad* ml) {
+    if (!model || !ml) return -1;
+    if (ml->has_angle) {
+        ml->angle_deg = in_to_base(model, ml->angle_deg, 0, 0, STRESS_DIM_ANGLE);
+        if (!isfinite(ml->angle_deg)) return -1;
+    }
+    char eff_t = ml->type;
+    if (ml->type == 'G') {
+        eff_t = (ml->dist[0] > 1.5) ? 'C' : ((ml->dist[0] > 0.5) ? 'L' : 'U');
+    }
+    if (eff_t == 'U') {
+        ml->vals[0] = in_to_base(model, ml->vals[0], 1, 1, STRESS_DIM_F_OVER_L);
+        if (ml->num_vals >= 3) {
+            ml->vals[1] = in_to_base(model, ml->vals[1], 1, 0, STRESS_DIM_L_OVER_F);
+            ml->vals[2] = in_to_base(model, ml->vals[2], 1, 0, STRESS_DIM_L_OVER_F);
+        }
+    } else if (eff_t == 'L') {
+        ml->vals[0] = in_to_base(model, ml->vals[0], 1, 1, STRESS_DIM_F_OVER_L);
+        ml->vals[1] = in_to_base(model, ml->vals[1], 1, 1, STRESS_DIM_F_OVER_L);
+        if (ml->num_vals >= 4) {
+            ml->vals[2] = in_to_base(model, ml->vals[2], 1, 0, STRESS_DIM_L_OVER_F);
+            ml->vals[3] = in_to_base(model, ml->vals[3], 1, 0, STRESS_DIM_L_OVER_F);
+        }
+    } else if (eff_t == 'C') {
+        ml->vals[0] = in_to_base(model, ml->vals[0], 0, 1, STRESS_DIM_F_OVER_L);
+        if (ml->num_vals >= 2) {
+            ml->vals[1] = in_to_base(model, ml->vals[1], 1, 0, STRESS_DIM_L_OVER_F);
+        }
+    } else if (eff_t == 'M') {
+        ml->vals[0] = in_to_base(model, ml->vals[0], 1, 1, STRESS_DIM_L_TIMES_F);
+        if (ml->num_vals >= 2) {
+            ml->vals[1] = in_to_base(model, ml->vals[1], 1, 0, STRESS_DIM_L_OVER_F);
+        }
+    } else if (eff_t == 'D') {
+        for (int k = 0; k < 3; k++) {
+            ml->dist[k]     = in_to_base(model, ml->dist[k], 1, 0, STRESS_DIM_L_OVER_F);
+            ml->dist[6 + k] = in_to_base(model, ml->dist[6 + k], 1, 0, STRESS_DIM_L_OVER_F);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        if (!isfinite(ml->vals[k])) return -1;
+    }
+    for (int k = 0; k < 12; k++) {
+        if (!isfinite(ml->dist[k])) return -1;
+    }
+    return 0;
+}
+
 static int stress_load_internal(StressModel* model, LineSource* src) {
     reset_model(model);
     clear_error(model);
@@ -953,6 +1593,19 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     rc = -1; break;
                 }
             }
+            continue;
+        }
+        if (ci_prefix4(t1, "UNIT")) {
+            if (parse_units_line(model, after_t1, line_no, 0) != 0) { rc = -1; break; }
+            continue;
+        }
+        if (ci_prefix4(t1, "INPU") && ci_prefix4(t2, "UNIT")) {
+            if (parse_units_line(model, scan, line_no, 1) != 0) { rc = -1; break; }
+            continue;
+        }
+        if ((ci_prefix4(t1, "OUTP") || ci_prefix4(t1, "PRIN") || ci_prefix4(t1, "TABU")) &&
+            ci_prefix4(t2, "UNIT")) {
+            if (parse_units_line(model, scan, line_no, 2) != 0) { rc = -1; break; }
             continue;
         }
         if (ci_prefix4(t1, "JOIN") && ci_prefix4(t2, "COOR")) { snprintf(section, sizeof(section), "COOR"); continue; }
@@ -1069,6 +1722,12 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY coordinate on line %d", line_no);
                 rc = -1; break;
             }
+            lock_base_units(model);
+            cval = in_to_base(model, cval, 1, 0, STRESS_DIM_L_OVER_F);
+            if (!isfinite(cval)) {
+                set_error(model, STRESS_ERR_GEOMETRY, "Overflow converting SYMMETRY coordinate on line %d", line_no);
+                rc = -1; break;
+            }
             has_sym = 1;
             sym_axis = ax;
             sym_coord = cval;
@@ -1166,6 +1825,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY joint on line %d", line_no);
                         rc = -1; break;
                     }
+                    lock_base_units(model);
+                    cval = in_to_base(model, cval, 1, 0, STRESS_DIM_L_OVER_F);
                 } else {
                     if (!has_sym || parse_id_token(t_next, &src_id) != 0) {
                         set_error(model, STRESS_ERR_SYNTAX, "Invalid SYMMETRY joint on line %d", line_no);
@@ -1242,6 +1903,15 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 }
             }
             if (valid_joint) {
+                lock_base_units(model);
+                j.x = in_to_base(model, j.x, 1, 0, STRESS_DIM_L_OVER_F);
+                j.y = in_to_base(model, j.y, 1, 0, STRESS_DIM_L_OVER_F);
+                j.z = in_to_base(model, j.z, 1, 0, STRESS_DIM_L_OVER_F);
+                if (!isfinite(j.x) || !isfinite(j.y) || !isfinite(j.z)) {
+                    set_error(model, STRESS_ERR_GEOMETRY,
+                              "Overflow converting joint coordinates on line %d", line_no);
+                    rc = -1; break;
+                }
                 if (find_joint_index(model, j.id) >= 0) {
                     set_error(model, STRESS_ERR_DUPLICATE_ID,
                               "Duplicate joint ID %d on line %d", j.id, line_no);
@@ -1285,7 +1955,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                                       "Invalid BETA angle on line %d", line_no);
                             rc = -1; break;
                         }
-                        m.beta = bv;
+                        lock_base_units(model);
+                        m.beta = in_to_base(model, bv, 0, 0, STRESS_DIM_ANGLE);
                     }
                 }
                 if (rc != 0) break;
@@ -1311,6 +1982,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             PropRule pr = {0};
             pr.start = (int)s_id;
             pr.end = pr.start;
+            lock_base_units(model);
             while (next_token(&p, tok, sizeof(tok))) {
                 if (ci_eq(tok, "THRU")) {
                     char end_tok[64];
@@ -1326,47 +1998,328 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         rc = -1; break;
                     }
                     pr.end = (int)e_id;
+                } else if (ci_prefix4(tok, "PRIS")) {
+                    /* PRISMATIC: subsequent AX/AY/AZ/IX/IY/IZ/BETA tokens */
+                    continue;
+                } else if (ci_prefix4(tok, "GIRD")) {
+                    double vals[6] = {0};
+                    int cnt = 0;
+                    int has_kw = 0;
+                    char sub[64];
+                    while (peek_const_token(p, sub, sizeof(sub))) {
+                        if (ci_eq(sub, "BETA")) break;
+                        next_token(&p, sub, sizeof(sub));
+                        if (ci_eq(sub, "BT") || ci_eq(sub, "TT") || ci_eq(sub, "HW") ||
+                            ci_eq(sub, "TW") || ci_eq(sub, "BB") || ci_eq(sub, "TB")) {
+                            has_kw = 1;
+                            char vtok[64];
+                            double vv = 0.0;
+                            if (!next_token(&p, vtok, sizeof(vtok)) || parse_frac_double(vtok, &vv) != 0) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid GIRDER dimension on line %d", line_no);
+                                rc = -1; break;
+                            }
+                            if (ci_eq(sub, "BT")) vals[0] = vv;
+                            else if (ci_eq(sub, "TT")) vals[1] = vv;
+                            else if (ci_eq(sub, "HW")) vals[2] = vv;
+                            else if (ci_eq(sub, "TW")) vals[3] = vv;
+                            else if (ci_eq(sub, "BB")) vals[4] = vv;
+                            else vals[5] = vv;
+                        } else {
+                            double vv = 0.0;
+                            if (parse_frac_double(sub, &vv) != 0 || cnt >= 6) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid GIRDER token '%s' on line %d", sub, line_no);
+                                rc = -1; break;
+                            }
+                            vals[cnt++] = vv;
+                        }
+                    }
+                    if (rc != 0) break;
+                    if (!has_kw && cnt != 6) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "GIRDER requires 6 dimensions on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    for (int k = 0; k < 6; k++) vals[k] = in_to_base(model, vals[k], 1, 0, STRESS_DIM_L_OVER_F);
+                    StressSectionProps sp;
+                    if (stress_section_girder(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], &sp) != 0) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "Invalid GIRDER dimensions on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    pr.ax = sp.ax; pr.has_ax = 1;
+                    pr.ix = sp.ix; pr.has_ix = 1;
+                    pr.iy = sp.iy; pr.has_iy = 1;
+                    pr.iz = sp.iz; pr.has_iz = 1;
+                } else if (ci_prefix4(tok, "CHAN")) {
+                    double vals[6] = {0};
+                    int cnt = 0;
+                    int has_kw = 0;
+                    double d_val = 0.0, bf_val = 0.0, tf_val = 0.0;
+                    int has_4kw = 0;
+                    char sub[64];
+                    while (peek_const_token(p, sub, sizeof(sub))) {
+                        if (ci_eq(sub, "BETA")) break;
+                        next_token(&p, sub, sizeof(sub));
+                        if (ci_eq(sub, "BT") || ci_eq(sub, "TT") || ci_eq(sub, "HW") ||
+                            ci_eq(sub, "TW") || ci_eq(sub, "BB") || ci_eq(sub, "TB") ||
+                            ci_eq(sub, "D") || ci_eq(sub, "BF") || ci_eq(sub, "TF")) {
+                            has_kw = 1;
+                            char vtok[64];
+                            double vv = 0.0;
+                            if (!next_token(&p, vtok, sizeof(vtok)) || parse_frac_double(vtok, &vv) != 0) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid CHANNEL dimension on line %d", line_no);
+                                rc = -1; break;
+                            }
+                            if (ci_eq(sub, "BT")) vals[0] = vv;
+                            else if (ci_eq(sub, "TT")) vals[1] = vv;
+                            else if (ci_eq(sub, "HW")) vals[2] = vv;
+                            else if (ci_eq(sub, "TW")) vals[3] = vv;
+                            else if (ci_eq(sub, "BB")) vals[4] = vv;
+                            else if (ci_eq(sub, "TB")) vals[5] = vv;
+                            else if (ci_eq(sub, "D")) { d_val = vv; has_4kw = 1; }
+                            else if (ci_eq(sub, "BF")) { bf_val = vv; has_4kw = 1; }
+                            else { tf_val = vv; has_4kw = 1; }
+                        } else {
+                            double vv = 0.0;
+                            if (parse_frac_double(sub, &vv) != 0 || cnt >= 6) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid CHANNEL token '%s' on line %d", sub, line_no);
+                                rc = -1; break;
+                            }
+                            vals[cnt++] = vv;
+                        }
+                    }
+                    if (rc != 0) break;
+                    if (!has_kw) {
+                        if (cnt == 4) {
+                            double d = vals[0], bf = vals[1], tf = vals[2], tw = vals[3];
+                            vals[0] = bf; vals[1] = tf; vals[2] = d - 2.0 * tf;
+                            vals[3] = tw; vals[4] = bf; vals[5] = tf;
+                        } else if (cnt != 6) {
+                            set_error(model, STRESS_ERR_GEOMETRY, "CHANNEL requires 4 or 6 dimensions on line %d", line_no);
+                            rc = -1; break;
+                        }
+                    } else if (has_4kw) {
+                        vals[0] = bf_val; vals[1] = tf_val; vals[2] = d_val - 2.0 * tf_val;
+                        vals[4] = bf_val; vals[5] = tf_val;
+                    }
+                    for (int k = 0; k < 6; k++) vals[k] = in_to_base(model, vals[k], 1, 0, STRESS_DIM_L_OVER_F);
+                    StressSectionProps sp;
+                    if (stress_section_channel(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], &sp) != 0) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "Invalid CHANNEL dimensions on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    pr.ax = sp.ax; pr.has_ax = 1;
+                    pr.ix = sp.ix; pr.has_ix = 1;
+                    pr.iy = sp.iy; pr.has_iy = 1;
+                    pr.iz = sp.iz; pr.has_iz = 1;
+                } else if (ci_prefix4(tok, "ANGL")) {
+                    double vals[3] = {0};
+                    int cnt = 0, has_kw = 0;
+                    char sub[64];
+                    while (peek_const_token(p, sub, sizeof(sub))) {
+                        if (ci_eq(sub, "BETA")) break;
+                        next_token(&p, sub, sizeof(sub));
+                        if (ci_eq(sub, "LA") || ci_eq(sub, "LB") || ci_eq(sub, "T")) {
+                            has_kw = 1;
+                            char vtok[64];
+                            double vv = 0.0;
+                            if (!next_token(&p, vtok, sizeof(vtok)) || parse_frac_double(vtok, &vv) != 0) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid ANGLE dimension on line %d", line_no);
+                                rc = -1; break;
+                            }
+                            if (ci_eq(sub, "LA")) vals[0] = vv;
+                            else if (ci_eq(sub, "LB")) vals[1] = vv;
+                            else vals[2] = vv;
+                        } else {
+                            double vv = 0.0;
+                            if (parse_frac_double(sub, &vv) != 0 || cnt >= 3) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid ANGLE token '%s' on line %d", sub, line_no);
+                                rc = -1; break;
+                            }
+                            vals[cnt++] = vv;
+                        }
+                    }
+                    if (rc != 0) break;
+                    if (!has_kw && cnt != 3) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "ANGLE requires 3 dimensions on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    for (int k = 0; k < 3; k++) vals[k] = in_to_base(model, vals[k], 1, 0, STRESS_DIM_L_OVER_F);
+                    StressSectionProps sp;
+                    if (stress_section_angle(vals[0], vals[1], vals[2], &sp) != 0) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "Invalid ANGLE dimensions on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    pr.ax = sp.ax; pr.has_ax = 1;
+                    pr.ix = sp.ix; pr.has_ix = 1;
+                    pr.iy = sp.iy; pr.has_iy = 1;
+                    pr.iz = sp.iz; pr.has_iz = 1;
+                } else if (ci_eq(tok, "AISC") || find_aisc_shape(tok) != NULL) {
+                    char desig[64] = "";
+                    if (ci_eq(tok, "AISC")) {
+                        char tser[32] = "";
+                        if (!next_token(&p, tser, sizeof(tser))) {
+                            set_error(model, STRESS_ERR_SYNTAX, "Missing AISC designation on line %d", line_no);
+                            rc = -1; break;
+                        }
+                        if (find_aisc_shape(tser) != NULL) {
+                            snprintf(desig, sizeof(desig), "%.63s", tser);
+                        } else {
+                            char td[32] = "", tw[32] = "";
+                            if (!next_token(&p, td, sizeof(td)) || !next_token(&p, tw, sizeof(tw))) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Unknown AISC shape '%s' on line %d", tser, line_no);
+                                rc = -1; break;
+                            }
+                            if (ci_eq(tser, "L")) {
+                                char nxt[32] = "";
+                                double d_tmp = 0.0;
+                                if (peek_const_token(p, nxt, sizeof(nxt)) && parse_frac_double(nxt, &d_tmp) == 0 &&
+                                    !ci_eq(nxt, "BETA")) {
+                                    next_token(&p, nxt, sizeof(nxt));
+                                    snprintf(desig, sizeof(desig), "L%.15sX%.15sX%.15s", td, tw, nxt);
+                                } else {
+                                    snprintf(desig, sizeof(desig), "L %.15s %.15s", td, tw);
+                                }
+                            } else {
+                                snprintf(desig, sizeof(desig), "%.15sX%.15sX%.15s", tser, td, tw);
+                                /* If series + depth + weight (2 numbers), join as SERIES<D>X<W> */
+                                snprintf(desig, sizeof(desig), "%.15s%.15sX%.15s", tser, td, tw);
+                            }
+                        }
+                    } else {
+                        snprintf(desig, sizeof(desig), "%.63s", tok);
+                    }
+                    double bt = 0.0, tt = 0.0, bb = 0.0, tb = 0.0;
+                    double cov[4] = {0};
+                    int ccnt = 0;
+                    char sub[64];
+                    while (peek_const_token(p, sub, sizeof(sub))) {
+                        if (ci_eq(sub, "BETA")) break;
+                        next_token(&p, sub, sizeof(sub));
+                        if (ci_eq(sub, "TOP")) {
+                            char t1v[32], t2v[32];
+                            if (!next_token(&p, t1v, sizeof(t1v)) || !next_token(&p, t2v, sizeof(t2v)) ||
+                                parse_frac_double(t1v, &bt) != 0 || parse_frac_double(t2v, &tt) != 0) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC TOP cover plate on line %d", line_no);
+                                rc = -1; break;
+                            }
+                        } else if (ci_prefix4(sub, "BOTT") || ci_eq(sub, "BOT")) {
+                            char t1v[32], t2v[32];
+                            if (!next_token(&p, t1v, sizeof(t1v)) || !next_token(&p, t2v, sizeof(t2v)) ||
+                                parse_frac_double(t1v, &bb) != 0 || parse_frac_double(t2v, &tb) != 0) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC BOTTOM cover plate on line %d", line_no);
+                                rc = -1; break;
+                            }
+                        } else if (ci_prefix4(sub, "COVE")) {
+                            char t1v[32], t2v[32];
+                            if (!next_token(&p, t1v, sizeof(t1v)) || !next_token(&p, t2v, sizeof(t2v)) ||
+                                parse_frac_double(t1v, &bt) != 0 || parse_frac_double(t2v, &tt) != 0) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC COVER plate on line %d", line_no);
+                                rc = -1; break;
+                            }
+                            char n1[32];
+                            double tmpv = 0.0;
+                            if (peek_const_token(p, n1, sizeof(n1)) && !ci_eq(n1, "BETA") &&
+                                parse_frac_double(n1, &tmpv) == 0) {
+                                next_token(&p, n1, sizeof(n1));
+                                char n2[32];
+                                if (!next_token(&p, n2, sizeof(n2)) || parse_frac_double(n2, &tb) != 0) {
+                                    set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC COVER plate on line %d", line_no);
+                                    rc = -1; break;
+                                }
+                                bb = tmpv;
+                            } else {
+                                bb = bt; tb = tt;
+                            }
+                        } else {
+                            double vv = 0.0;
+                            if (parse_frac_double(sub, &vv) != 0 || ccnt >= 4) {
+                                set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC token '%s' on line %d", sub, line_no);
+                                rc = -1; break;
+                            }
+                            cov[ccnt++] = vv;
+                        }
+                    }
+                    if (rc != 0) break;
+                    if (ccnt == 4) { bt = cov[0]; tt = cov[1]; bb = cov[2]; tb = cov[3]; }
+                    else if (ccnt == 2) { bt = cov[0]; tt = cov[1]; bb = cov[0]; tb = cov[1]; }
+                    else if (ccnt != 0) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC cover plate values on line %d", line_no);
+                        rc = -1; break;
+                    }
+                    bt = in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F);
+                    tt = in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F);
+                    bb = in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F);
+                    tb = in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F);
+                    StressSectionProps sp;
+                    if (stress_section_aisc(desig, bt, tt, bb, tb, model->base_len, &sp) != 0) {
+                        set_error(model, STRESS_ERR_GEOMETRY, "Unknown AISC shape '%s' on line %d", desig, line_no);
+                        rc = -1; break;
+                    }
+                    pr.ax = sp.ax; pr.has_ax = 1;
+                    pr.ix = sp.ix; pr.has_ix = 1;
+                    pr.iy = sp.iy; pr.has_iy = 1;
+                    pr.iz = sp.iz; pr.has_iz = 1;
                 } else if (ci_eq(tok, "AX")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.ax = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_ax = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.ax = in_to_base(model, pr.ax, 2, 0, STRESS_DIM_L_OVER_F);
+                            pr.has_ax = 1;
+                        }
                     }
                 } else if (ci_eq(tok, "AY")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.ay = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_ay = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.ay = in_to_base(model, pr.ay, 2, 0, STRESS_DIM_L_OVER_F);
+                            pr.has_ay = 1;
+                        }
                     }
                 } else if (ci_eq(tok, "AZ")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.az = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_az = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.az = in_to_base(model, pr.az, 2, 0, STRESS_DIM_L_OVER_F);
+                            pr.has_az = 1;
+                        }
                     }
                 } else if (ci_eq(tok, "IX")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.ix = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_ix = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.ix = in_to_base(model, pr.ix, 4, 0, STRESS_DIM_L_OVER_F);
+                            pr.has_ix = 1;
+                        }
                     }
                 } else if (ci_eq(tok, "IY")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.iy = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_iy = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.iy = in_to_base(model, pr.iy, 4, 0, STRESS_DIM_L_OVER_F);
+                            pr.has_iy = 1;
+                        }
                     }
                 } else if (ci_eq(tok, "IZ")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.iz = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_iz = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.iz = in_to_base(model, pr.iz, 4, 0, STRESS_DIM_L_OVER_F);
+                            pr.has_iz = 1;
+                        }
                     }
                 } else if (ci_eq(tok, "BETA")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
                         pr.beta = strtod(v_tok, &ep);
-                        if (ep != v_tok && *ep == '\0') pr.has_beta = 1;
+                        if (ep != v_tok && *ep == '\0') {
+                            pr.beta = in_to_base(model, pr.beta, 0, 0, STRESS_DIM_ANGLE);
+                            pr.has_beta = 1;
+                        }
                     }
                 }
             }
@@ -1422,6 +2375,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                                   "Invalid spring stiffness '%s' on line %d", vtok, line_no);
                         rc = -1; break;
                     }
+                    lock_base_units(model);
+                    kv = in_to_base(model, kv, 1, 1,
+                                    (sp_comp < 3) ? STRESS_DIM_F_OVER_L : STRESS_DIM_L_TIMES_F);
+                    if (!isfinite(kv)) {
+                        set_error(model, STRESS_ERR_GEOMETRY,
+                                  "Overflow converting spring stiffness on line %d", line_no);
+                        rc = -1; break;
+                    }
                     rr.has_spring[sp_comp] = 1;
                     rr.spring[sp_comp] = kv;
                     if (!is_spring_sec) rr.rel[sp_comp] = 1;
@@ -1444,6 +2405,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         if (!isfinite(kv) || kv < 0.0) {
                             set_error(model, STRESS_ERR_GEOMETRY,
                                       "Invalid spring stiffness '%s' on line %d", vtok, line_no);
+                            rc = -1; break;
+                        }
+                        lock_base_units(model);
+                        kv = in_to_base(model, kv, 1, 1,
+                                        (comp < 3) ? STRESS_DIM_F_OVER_L : STRESS_DIM_L_TIMES_F);
+                        if (!isfinite(kv)) {
+                            set_error(model, STRESS_ERR_GEOMETRY,
+                                      "Overflow converting spring stiffness on line %d", line_no);
                             rc = -1; break;
                         }
                         rr.has_spring[comp] = 1;
@@ -1520,6 +2489,13 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 double mag = strtod(mag_tok, &ep);
                 if (ep == mag_tok || *ep != '\0' || !isfinite(mag)) {
                     set_error(model, STRESS_ERR_SYNTAX, "Invalid magnitude '%s' in JOINT LOADS on line %d", mag_tok, line_no);
+                    rc = -1; break;
+                }
+                lock_base_units(model);
+                mag = (kind == 'F') ? in_to_base(model, mag, 0, 1, STRESS_DIM_F_OVER_L)
+                                    : in_to_base(model, mag, 1, 1, STRESS_DIM_L_TIMES_F);
+                if (!isfinite(mag)) {
+                    set_error(model, STRESS_ERR_LOAD, "Overflow converting joint load on line %d", line_no);
                     rc = -1; break;
                 }
                 if (!has_thru) {
@@ -1607,6 +2583,12 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 double mag = strtod(mag_tok, &ep);
                 if (ep == mag_tok || *ep != '\0' || !isfinite(mag)) {
                     set_error(model, STRESS_ERR_SYNTAX, "Invalid value '%s' in JOINT DISPLACEMENTS on line %d", mag_tok, line_no);
+                    rc = -1; break;
+                }
+                lock_base_units(model);
+                if (kind == 'F') mag = in_to_base(model, mag, 1, 0, STRESS_DIM_L_OVER_F);
+                if (!isfinite(mag)) {
+                    set_error(model, STRESS_ERR_LOAD, "Overflow converting joint displacement on line %d", line_no);
                     rc = -1; break;
                 }
                 if (!has_thru) {
@@ -1715,6 +2697,11 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             if (rc != 0) break;
             if (cnt == 0) {
                 set_error(model, STRESS_ERR_LOAD, "Empty MEMBER DISTORTIONS on line %d", line_no);
+                rc = -1; break;
+            }
+            lock_base_units(model);
+            if (convert_member_load_to_base(model, &mr.ml) != 0) {
+                set_error(model, STRESS_ERR_LOAD, "Overflow converting MEMBER DISTORTIONS on line %d", line_no);
                 rc = -1; break;
             }
             if (ensure_capacity((void**)&mload_rules, &max_mload_rules,
@@ -2006,6 +2993,11 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 continue;
             }
 
+            lock_base_units(model);
+            if (convert_member_load_to_base(model, &mr.ml) != 0) {
+                set_error(model, STRESS_ERR_LOAD, "Overflow converting member load on line %d", line_no);
+                rc = -1; break;
+            }
             if (ensure_capacity((void**)&mload_rules, &max_mload_rules,
                                 num_mload_rules, sizeof(MloadRule)) != 0) {
                 set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member load rules");
@@ -2598,7 +3590,7 @@ static int compute_member_load_fef_12(const MemberLoad* ml, double L, double fef
     if (!ml->has_angle || ml->axis == 'X') {
         return compute_member_load_fef_12_basic(ml->axis, ml->type, ml->num_vals, ml->vals, L, fef_l);
     }
-    double ang = ml->angle_deg * (acos(-1.0) / 180.0);
+    double ang = ml->angle_deg * (STRESS_DOS_PI / 180.0);
     double s = sin(ang), c = cos(ang);
     double v_perp[4] = {ml->vals[0] * s, ml->vals[1], ml->vals[2], ml->vals[3]};
     double v_ax[4] = {ml->vals[0] * c, ml->vals[1], ml->vals[2], ml->vals[3]};
@@ -3248,7 +4240,7 @@ int stress_solve(StressModel* model) {
         return -1;
     }
 
-    const double deg_to_rad = 3.14159265358979323846 / 180.0;
+    const double deg_to_rad = STRESS_DOS_PI / 180.0;
 
     // Direct packed upper-triangular banded assembly
     for (int i = 0; i < nm; i++) {
@@ -3638,7 +4630,7 @@ int stress_solve(StressModel* model) {
             const Joint* j = &model->joints[i];
             for (int comp = 0; comp < 6; comp++) {
                 size_t d = (size_t)i * 6 + (size_t)comp;
-                if (dof_map[d] != SIZE_MAX && j->springs[comp] == 0.0) {
+                if ((!j->is_support || dof_map[d] != SIZE_MAX) && j->springs[comp] == 0.0) {
                     lc->reactions_6[d] = 0.0;
                 }
             }
@@ -3695,6 +4687,67 @@ int stress_solve(StressModel* model) {
             }
             for (size_t d = 0; d < (size_t)nm * 6; d++) {
                 lc->member_forces[d] += fac * src_lc->member_forces[d];
+            }
+        }
+    }
+
+    if (model->out_len != model->base_len || model->out_force != model->base_force) {
+        double f_disp = length_unit_factor(model->base_len, model->out_len);
+        double f_force = force_unit_factor(model->base_force, model->out_force);
+        double f_mom = f_disp * f_force;
+        for (size_t c = 0; c < model->num_load_cases; c++) {
+            LoadCase* lc = &model->load_cases[c];
+            for (int i = 0; i < n; i++) {
+                size_t b = (size_t)i * 6;
+                lc->displacements_6[b + 0] *= f_disp;
+                lc->displacements_6[b + 1] *= f_disp;
+                lc->displacements_6[b + 2] *= f_disp;
+                lc->reactions_6[b + 0] *= f_force;
+                lc->reactions_6[b + 1] *= f_force;
+                lc->reactions_6[b + 2] *= f_force;
+                lc->reactions_6[b + 3] *= f_mom;
+                lc->reactions_6[b + 4] *= f_mom;
+                lc->reactions_6[b + 5] *= f_mom;
+                for (int comp = 0; comp < 6; comp++) {
+                    if (!isfinite(lc->displacements_6[b + (size_t)comp]) ||
+                        !isfinite(lc->reactions_6[b + (size_t)comp])) {
+                        invalidate_results(model);
+                        set_error(model, STRESS_ERR_SINGULAR, "Result overflow during unit conversion");
+                        free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                        free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
+                        return -1;
+                    }
+                }
+                lc->displacements[(size_t)i * 3 + 0] = lc->displacements_6[b + 2];
+                lc->displacements[(size_t)i * 3 + 1] = lc->displacements_6[b + 3];
+                lc->displacements[(size_t)i * 3 + 2] = lc->displacements_6[b + 4];
+                lc->reactions[(size_t)i * 3 + 0] = lc->reactions_6[b + 2];
+                lc->reactions[(size_t)i * 3 + 1] = lc->reactions_6[b + 3];
+                lc->reactions[(size_t)i * 3 + 2] = lc->reactions_6[b + 4];
+            }
+            for (int i = 0; i < nm; i++) {
+                size_t b = (size_t)i * 12;
+                for (int end = 0; end < 2; end++) {
+                    size_t off = b + (size_t)end * 6;
+                    for (int k = 0; k < 3; k++) {
+                        lc->member_forces_12[off + (size_t)k]     *= f_force;
+                        lc->member_forces_12[off + 3 + (size_t)k] *= f_mom;
+                        if (!isfinite(lc->member_forces_12[off + (size_t)k]) ||
+                            !isfinite(lc->member_forces_12[off + 3 + (size_t)k])) {
+                            invalidate_results(model);
+                            set_error(model, STRESS_ERR_SINGULAR, "Result overflow during unit conversion");
+                            free(u_s); free(m_idx1); free(m_idx2); free(joint_order); free(dof_map); free(eq_to_dof);
+                            free(U_packed); free(scale); free(F); free(F_sub); free(U_sub);
+                            return -1;
+                        }
+                    }
+                }
+                lc->member_forces[(size_t)i * 6 + 0] = lc->member_forces_12[b + 2];
+                lc->member_forces[(size_t)i * 6 + 1] = lc->member_forces_12[b + 3];
+                lc->member_forces[(size_t)i * 6 + 2] = lc->member_forces_12[b + 4];
+                lc->member_forces[(size_t)i * 6 + 3] = lc->member_forces_12[b + 8];
+                lc->member_forces[(size_t)i * 6 + 4] = lc->member_forces_12[b + 9];
+                lc->member_forces[(size_t)i * 6 + 5] = lc->member_forces_12[b + 10];
             }
         }
     }
@@ -3975,11 +5028,17 @@ int stress_model_set_E(StressModel* model, double E) {
         set_error(model, STRESS_ERR_MATERIAL, "Invalid Young's modulus E=%g", E);
         return -1;
     }
-    model->E = E;
+    lock_base_units(model);
+    double E_b = in_to_base(model, E, 2, 1, STRESS_DIM_F_OVER_L);
+    if (!isfinite(E_b) || E_b <= 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid converted Young's modulus E=%g", E);
+        return -1;
+    }
+    model->E = E_b;
     model->has_E = 1;
     for (int i = 0; i < model->num_members; i++) {
         model->members[i].has_E = 0;
-        model->members[i].E = E;
+        model->members[i].E = E_b;
     }
     clear_error(model);
     invalidate_results(model);
@@ -3992,11 +5051,17 @@ int stress_model_set_G(StressModel* model, double G) {
         set_error(model, STRESS_ERR_MATERIAL, "Invalid shear modulus G=%g", G);
         return -1;
     }
-    model->G = G;
+    lock_base_units(model);
+    double G_b = in_to_base(model, G, 2, 1, STRESS_DIM_F_OVER_L);
+    if (!isfinite(G_b) || G_b < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid converted shear modulus G=%g", G);
+        return -1;
+    }
+    model->G = G_b;
     model->has_G = 1;
     for (int i = 0; i < model->num_members; i++) {
         model->members[i].has_G = 0;
-        model->members[i].G = G;
+        model->members[i].G = G_b;
     }
     clear_error(model);
     invalidate_results(model);
@@ -4026,12 +5091,102 @@ int stress_model_set_density(StressModel* model, double density) {
         set_error(model, STRESS_ERR_MATERIAL, "Invalid density=%g", density);
         return -1;
     }
-    model->density = density;
+    lock_base_units(model);
+    double d_b = in_to_base(model, density, 3, 1, STRESS_DIM_F_OVER_L);
+    if (!isfinite(d_b) || d_b < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid converted density=%g", density);
+        return -1;
+    }
+    model->density = d_b;
     model->has_density = 1;
     for (int i = 0; i < model->num_members; i++) {
         model->members[i].has_density = 0;
-        model->members[i].density = density;
+        model->members[i].density = d_b;
     }
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+StressLengthUnit stress_model_get_input_length_unit(const StressModel* model) {
+    return model ? model->in_len : STRESS_LEN_INCHES;
+}
+StressForceUnit stress_model_get_input_force_unit(const StressModel* model) {
+    return model ? model->in_force : STRESS_FORCE_KIPS;
+}
+StressAngleUnit stress_model_get_input_angle_unit(const StressModel* model) {
+    return model ? model->in_ang : STRESS_ANGLE_DEGREES;
+}
+StressLengthUnit stress_model_get_output_length_unit(const StressModel* model) {
+    return model ? model->out_len : STRESS_LEN_INCHES;
+}
+StressForceUnit stress_model_get_output_force_unit(const StressModel* model) {
+    return model ? model->out_force : STRESS_FORCE_KIPS;
+}
+StressAngleUnit stress_model_get_output_angle_unit(const StressModel* model) {
+    return model ? model->out_ang : STRESS_ANGLE_DEGREES;
+}
+
+int stress_model_set_units(StressModel* model, StressLengthUnit len_u,
+                           StressForceUnit force_u, StressAngleUnit ang_u) {
+    if (!model || !valid_len_unit(len_u) || !valid_force_unit(force_u) || !valid_ang_unit(ang_u)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid unit selection");
+        return -1;
+    }
+    model->in_len = len_u;
+    model->in_force = force_u;
+    model->in_ang = ang_u;
+    if (!model->base_units_locked) {
+        model->base_len = len_u;
+        model->base_force = force_u;
+        model->base_ang = ang_u;
+        model->base_units_locked = 1;
+    }
+    if (!model->out_units_explicit) {
+        model->out_len = len_u;
+        model->out_force = force_u;
+        model->out_ang = ang_u;
+    }
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_input_units(StressModel* model, StressLengthUnit len_u,
+                                 StressForceUnit force_u, StressAngleUnit ang_u) {
+    if (!model || !valid_len_unit(len_u) || !valid_force_unit(force_u) || !valid_ang_unit(ang_u)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid input unit selection");
+        return -1;
+    }
+    model->in_len = len_u;
+    model->in_force = force_u;
+    model->in_ang = ang_u;
+    if (!model->base_units_locked) {
+        model->base_len = len_u;
+        model->base_force = force_u;
+        model->base_ang = ang_u;
+        if (!model->out_units_explicit) {
+            model->out_len = len_u;
+            model->out_force = force_u;
+            model->out_ang = ang_u;
+        }
+        model->base_units_locked = 1;
+    }
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_output_units(StressModel* model, StressLengthUnit len_u,
+                                  StressForceUnit force_u, StressAngleUnit ang_u) {
+    if (!model || !valid_len_unit(len_u) || !valid_force_unit(force_u) || !valid_ang_unit(ang_u)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid output unit selection");
+        return -1;
+    }
+    model->out_len = len_u;
+    model->out_force = force_u;
+    model->out_ang = ang_u;
+    model->out_units_explicit = 1;
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -4158,7 +5313,15 @@ int stress_model_insert_joint_3d(StressModel* model, int index, int id, double x
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", id);
         return -1;
     }
-    Joint j = make_joint_3d(id, x, y, z, is_support, rel_norm);
+    lock_base_units(model);
+    double xb = in_to_base(model, x, 1, 0, STRESS_DIM_L_OVER_F);
+    double yb = in_to_base(model, y, 1, 0, STRESS_DIM_L_OVER_F);
+    double zb = in_to_base(model, z, 1, 0, STRESS_DIM_L_OVER_F);
+    if (!isfinite(xb) || !isfinite(yb) || !isfinite(zb)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting joint coordinates");
+        return -1;
+    }
+    Joint j = make_joint_3d(id, xb, yb, zb, is_support, rel_norm);
     if (insert_item((void**)&model->joints, &model->num_joints, &model->max_joints,
                     index, &j, sizeof(Joint)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint at index %d", index);
@@ -4189,7 +5352,15 @@ int stress_model_update_joint_3d(StressModel* model, int index, int id, double x
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate joint ID %d", id);
         return -1;
     }
-    Joint j = make_joint_3d(id, x, y, z, is_support, rel_norm);
+    lock_base_units(model);
+    double xb = in_to_base(model, x, 1, 0, STRESS_DIM_L_OVER_F);
+    double yb = in_to_base(model, y, 1, 0, STRESS_DIM_L_OVER_F);
+    double zb = in_to_base(model, z, 1, 0, STRESS_DIM_L_OVER_F);
+    if (!isfinite(xb) || !isfinite(yb) || !isfinite(zb)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting joint coordinates");
+        return -1;
+    }
+    Joint j = make_joint_3d(id, xb, yb, zb, is_support, rel_norm);
     memcpy(j.springs, model->joints[index].springs, sizeof(j.springs));
     model->joints[index] = j;
     clear_error(model);
@@ -4208,7 +5379,17 @@ int stress_model_set_joint_springs(StressModel* model, int index, const double s
             return -1;
         }
     }
-    memcpy(model->joints[index].springs, springs, sizeof(model->joints[index].springs));
+    lock_base_units(model);
+    double conv[6];
+    for (int c = 0; c < 6; c++) {
+        conv[c] = in_to_base(model, springs[c], 1, 1,
+                             (c < 3) ? STRESS_DIM_F_OVER_L : STRESS_DIM_L_TIMES_F);
+        if (!isfinite(conv[c])) {
+            set_error(model, STRESS_ERR_GEOMETRY, "Overflow converting spring stiffness");
+            return -1;
+        }
+    }
+    memcpy(model->joints[index].springs, conv, sizeof(model->joints[index].springs));
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -4283,8 +5464,21 @@ int stress_model_insert_member_3d(StressModel* model, int index, int id, int j1_
         set_error(model, STRESS_ERR_DUPLICATE_ID, "Duplicate member ID %d", id);
         return -1;
     }
-    Member m = make_member_3d(id, j1_id, j2_id, ax, ay, az, ix, iy, iz,
-                              beta_deg, model->E, model->G);
+    lock_base_units(model);
+    double axb = in_to_base(model, ax, 2, 0, STRESS_DIM_L_OVER_F);
+    double ayb = in_to_base(model, ay, 2, 0, STRESS_DIM_L_OVER_F);
+    double azb = in_to_base(model, az, 2, 0, STRESS_DIM_L_OVER_F);
+    double ixb = in_to_base(model, ix, 4, 0, STRESS_DIM_L_OVER_F);
+    double iyb = in_to_base(model, iy, 4, 0, STRESS_DIM_L_OVER_F);
+    double izb = in_to_base(model, iz, 4, 0, STRESS_DIM_L_OVER_F);
+    double bb  = in_to_base(model, beta_deg, 0, 0, STRESS_DIM_ANGLE);
+    if (!isfinite(axb) || !isfinite(ayb) || !isfinite(azb) ||
+        !isfinite(ixb) || !isfinite(iyb) || !isfinite(izb) || !isfinite(bb)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting member section properties");
+        return -1;
+    }
+    Member m = make_member_3d(id, j1_id, j2_id, axb, ayb, azb, ixb, iyb, izb,
+                              bb, model->E, model->G);
     if (insert_item((void**)&model->members, &model->num_members, &model->max_members,
                     index, &m, sizeof(Member)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting member at index %d", index);
@@ -4314,8 +5508,21 @@ int stress_model_update_member_3d(StressModel* model, int index, int id, int j1_
         return -1;
     }
     Member prev = model->members[index];
-    Member m = make_member_3d(id, j1_id, j2_id, ax, ay, az, ix, iy, iz,
-                              beta_deg, prev.E, prev.G);
+    lock_base_units(model);
+    double axb = in_to_base(model, ax, 2, 0, STRESS_DIM_L_OVER_F);
+    double ayb = in_to_base(model, ay, 2, 0, STRESS_DIM_L_OVER_F);
+    double azb = in_to_base(model, az, 2, 0, STRESS_DIM_L_OVER_F);
+    double ixb = in_to_base(model, ix, 4, 0, STRESS_DIM_L_OVER_F);
+    double iyb = in_to_base(model, iy, 4, 0, STRESS_DIM_L_OVER_F);
+    double izb = in_to_base(model, iz, 4, 0, STRESS_DIM_L_OVER_F);
+    double bb  = in_to_base(model, beta_deg, 0, 0, STRESS_DIM_ANGLE);
+    if (!isfinite(axb) || !isfinite(ayb) || !isfinite(azb) ||
+        !isfinite(ixb) || !isfinite(iyb) || !isfinite(izb) || !isfinite(bb)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting member section properties");
+        return -1;
+    }
+    Member m = make_member_3d(id, j1_id, j2_id, axb, ayb, azb, ixb, iyb, izb,
+                              bb, prev.E, prev.G);
     m.has_E = prev.has_E;
     m.has_G = prev.has_G;
     memcpy(m.start_releases, prev.start_releases, sizeof(m.start_releases));
@@ -4336,7 +5543,13 @@ int stress_model_set_member_beta(StressModel* model, int index, double beta_deg)
         set_error(model, STRESS_ERR_INVALID_ARG, "Non-finite member BETA angle");
         return -1;
     }
-    model->members[index].beta = beta_deg;
+    lock_base_units(model);
+    double bb = in_to_base(model, beta_deg, 0, 0, STRESS_DIM_ANGLE);
+    if (!isfinite(bb)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting member BETA angle");
+        return -1;
+    }
+    model->members[index].beta = bb;
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -4362,7 +5575,13 @@ int stress_model_set_member_E(StressModel* model, int index, double E) {
         set_error(model, STRESS_ERR_MATERIAL, "Invalid Young's modulus E=%g", E);
         return -1;
     }
-    model->members[index].E = E;
+    lock_base_units(model);
+    double Eb = in_to_base(model, E, 2, 1, STRESS_DIM_F_OVER_L);
+    if (!isfinite(Eb) || Eb <= 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid converted Young's modulus E=%g", E);
+        return -1;
+    }
+    model->members[index].E = Eb;
     model->members[index].has_E = 1;
     clear_error(model);
     invalidate_results(model);
@@ -4378,7 +5597,13 @@ int stress_model_set_member_G(StressModel* model, int index, double G) {
         set_error(model, STRESS_ERR_MATERIAL, "Invalid shear modulus G=%g", G);
         return -1;
     }
-    model->members[index].G = G;
+    lock_base_units(model);
+    double Gb = in_to_base(model, G, 2, 1, STRESS_DIM_F_OVER_L);
+    if (!isfinite(Gb) || Gb < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid converted shear modulus G=%g", G);
+        return -1;
+    }
+    model->members[index].G = Gb;
     model->members[index].has_G = 1;
     clear_error(model);
     invalidate_results(model);
@@ -4410,7 +5635,13 @@ int stress_model_set_member_density(StressModel* model, int index, double densit
         set_error(model, STRESS_ERR_MATERIAL, "Invalid density=%g", density);
         return -1;
     }
-    model->members[index].density = density;
+    lock_base_units(model);
+    double db = in_to_base(model, density, 3, 1, STRESS_DIM_F_OVER_L);
+    if (!isfinite(db) || db < 0.0) {
+        set_error(model, STRESS_ERR_MATERIAL, "Invalid converted density=%g", density);
+        return -1;
+    }
+    model->members[index].density = db;
     model->members[index].has_density = 1;
     clear_error(model);
     invalidate_results(model);
@@ -4445,6 +5676,100 @@ int stress_model_set_member_releases(StressModel* model, int index,
     return 0;
 }
 
+static int apply_section_to_member(StressModel* model, int index, const StressSectionProps* sp) {
+    Member* m = &model->members[index];
+    m->ax = sp->ax;
+    m->ay = sp->ay;
+    m->az = sp->az;
+    m->ix = sp->ix;
+    m->iy = sp->iy;
+    m->iz = sp->iz;
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_set_member_section_girder(StressModel* model, int index,
+                                           double bt, double tt, double hw,
+                                           double tw, double bb, double tb) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    lock_base_units(model);
+    StressSectionProps sp;
+    if (stress_section_girder(in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F),
+                              in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F),
+                              in_to_base(model, hw, 1, 0, STRESS_DIM_L_OVER_F),
+                              in_to_base(model, tw, 1, 0, STRESS_DIM_L_OVER_F),
+                              in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F),
+                              in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F), &sp) != 0) {
+        set_error(model, STRESS_ERR_GEOMETRY, "Invalid GIRDER section dimensions");
+        return -1;
+    }
+    return apply_section_to_member(model, index, &sp);
+}
+
+int stress_model_set_member_section_channel(StressModel* model, int index,
+                                            double bt, double tt, double hw,
+                                            double tw, double bb, double tb) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    lock_base_units(model);
+    StressSectionProps sp;
+    if (stress_section_channel(in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F),
+                               in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F),
+                               in_to_base(model, hw, 1, 0, STRESS_DIM_L_OVER_F),
+                               in_to_base(model, tw, 1, 0, STRESS_DIM_L_OVER_F),
+                               in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F),
+                               in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F), &sp) != 0) {
+        set_error(model, STRESS_ERR_GEOMETRY, "Invalid CHANNEL section dimensions");
+        return -1;
+    }
+    return apply_section_to_member(model, index, &sp);
+}
+
+int stress_model_set_member_section_angle(StressModel* model, int index,
+                                          double la, double lb, double t) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    lock_base_units(model);
+    StressSectionProps sp;
+    if (stress_section_angle(in_to_base(model, la, 1, 0, STRESS_DIM_L_OVER_F),
+                             in_to_base(model, lb, 1, 0, STRESS_DIM_L_OVER_F),
+                             in_to_base(model, t, 1, 0, STRESS_DIM_L_OVER_F), &sp) != 0) {
+        set_error(model, STRESS_ERR_GEOMETRY, "Invalid ANGLE section dimensions");
+        return -1;
+    }
+    return apply_section_to_member(model, index, &sp);
+}
+
+int stress_model_set_member_section_aisc(StressModel* model, int index,
+                                         const char* designation,
+                                         double bt, double tt, double bb, double tb) {
+    if (!model || index < 0 || index >= model->num_members) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid member index %d", index);
+        return -1;
+    }
+    lock_base_units(model);
+    StressSectionProps sp;
+    if (stress_section_aisc(designation,
+                            in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F),
+                            in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F),
+                            in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F),
+                            in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F),
+                            model->base_len, &sp) != 0) {
+        set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC section '%s'",
+                  designation ? designation : "");
+        return -1;
+    }
+    return apply_section_to_member(model, index, &sp);
+}
+
 int stress_model_add_joint_load(StressModel* model, int jid, char axis, double magnitude) {
     LoadCase* lc = active_load_case_mut(model);
     if (!lc) return -1;
@@ -4463,7 +5788,15 @@ int stress_model_add_joint_load_ex(StressModel* model, int jid, char type, char 
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load type, axis, or magnitude");
         return -1;
     }
-    JointLoad jl = {.jid = jid, .type = upper_type, .axis = upper_axis, .magnitude = magnitude};
+    lock_base_units(model);
+    double mag_b = (upper_type == 'F')
+                       ? in_to_base(model, magnitude, 0, 1, STRESS_DIM_F_OVER_L)
+                       : in_to_base(model, magnitude, 1, 1, STRESS_DIM_L_TIMES_F);
+    if (!isfinite(mag_b)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting joint load");
+        return -1;
+    }
+    JointLoad jl = {.jid = jid, .type = upper_type, .axis = upper_axis, .magnitude = mag_b};
     if (insert_item((void**)&lc->joint_loads, &lc->num_joint_loads,
                     &lc->max_joint_loads, lc->num_joint_loads, &jl, sizeof(JointLoad)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint load");
@@ -4486,13 +5819,21 @@ int stress_model_add_joint_displacement(StressModel* model, int jid, char type, 
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint displacement argument");
         return -1;
     }
+    lock_base_units(model);
+    double mag_b = (upper_type == 'F')
+                       ? in_to_base(model, magnitude, 1, 0, STRESS_DIM_L_OVER_F)
+                       : magnitude;
+    if (!isfinite(mag_b)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting joint displacement");
+        return -1;
+    }
     if (ensure_capacity((void**)&lc->joint_disps, &lc->max_joint_disps,
                         lc->num_joint_disps, sizeof(JointDisp)) != 0) {
         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joint displacement");
         return -1;
     }
     lc->joint_disps[lc->num_joint_disps++] = (JointDisp){
-        .jid = jid, .type = upper_type, .axis = upper_axis, .magnitude = magnitude};
+        .jid = jid, .type = upper_type, .axis = upper_axis, .magnitude = mag_b};
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -4508,6 +5849,14 @@ int stress_model_insert_joint_load(StressModel* model, int index, int jid, char 
         return -1;
     }
     JointLoad jl = make_joint_load(jid, upper_axis, magnitude);
+    lock_base_units(model);
+    jl.magnitude = (jl.type == 'F')
+                       ? in_to_base(model, jl.magnitude, 0, 1, STRESS_DIM_F_OVER_L)
+                       : in_to_base(model, jl.magnitude, 1, 1, STRESS_DIM_L_TIMES_F);
+    if (!isfinite(jl.magnitude)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting joint load");
+        return -1;
+    }
     if (insert_item((void**)&lc->joint_loads, &lc->num_joint_loads,
                     &lc->max_joint_loads, index, &jl, sizeof(JointLoad)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting joint load at index %d", index);
@@ -4530,7 +5879,16 @@ int stress_model_update_joint_load(StressModel* model, int index, int jid, char 
         set_error(model, STRESS_ERR_INVALID_ARG, "Invalid joint load axis or magnitude");
         return -1;
     }
-    lc->joint_loads[index] = make_joint_load(jid, upper_axis, magnitude);
+    JointLoad jl = make_joint_load(jid, upper_axis, magnitude);
+    lock_base_units(model);
+    jl.magnitude = (jl.type == 'F')
+                       ? in_to_base(model, jl.magnitude, 0, 1, STRESS_DIM_F_OVER_L)
+                       : in_to_base(model, jl.magnitude, 1, 1, STRESS_DIM_L_TIMES_F);
+    if (!isfinite(jl.magnitude)) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting joint load");
+        return -1;
+    }
+    lc->joint_loads[index] = jl;
     clear_error(model);
     invalidate_results(model);
     return 0;
@@ -4558,8 +5916,14 @@ int stress_model_add_member_load(StressModel* model, int mid, char axis, char ty
 static int append_member_load_struct(StressModel* model, const MemberLoad* ml) {
     LoadCase* lc = active_load_case_mut(model);
     if (!lc) return -1;
+    MemberLoad conv = *ml;
+    lock_base_units(model);
+    if (convert_member_load_to_base(model, &conv) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting member load");
+        return -1;
+    }
     if (insert_item((void**)&lc->member_loads, &lc->num_member_loads,
-                    &lc->max_member_loads, lc->num_member_loads, ml, sizeof(MemberLoad)) != 0) {
+                    &lc->max_member_loads, lc->num_member_loads, &conv, sizeof(MemberLoad)) != 0) {
         set_error(model, STRESS_ERR_NOMEM, "Failed appending member load");
         return -1;
     }
@@ -4667,6 +6031,11 @@ int stress_model_insert_member_load(StressModel* model, int index, int mid, char
         }
     }
     MemberLoad ml = make_member_load(mid, upper_axis, upper_type, vals);
+    lock_base_units(model);
+    if (convert_member_load_to_base(model, &ml) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting member load");
+        return -1;
+    }
     if (insert_item((void**)&lc->member_loads, &lc->num_member_loads,
                     &lc->max_member_loads, index, &ml, sizeof(MemberLoad)) != 0) {
         set_error(model, STRESS_ERR_INVALID_ARG, "Failed inserting member load at index %d", index);
@@ -4702,7 +6071,13 @@ int stress_model_update_member_load(StressModel* model, int index, int mid, char
             }
         }
     }
-    lc->member_loads[index] = make_member_load(mid, upper_axis, upper_type, vals);
+    MemberLoad ml = make_member_load(mid, upper_axis, upper_type, vals);
+    lock_base_units(model);
+    if (convert_member_load_to_base(model, &ml) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Overflow converting member load");
+        return -1;
+    }
+    lc->member_loads[index] = ml;
     clear_error(model);
     invalidate_results(model);
     return 0;

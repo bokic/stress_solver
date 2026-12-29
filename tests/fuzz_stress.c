@@ -119,6 +119,12 @@ static void touch_all_getters(const StressModel* m) {
     (void)stress_model_get_G(m);
     (void)stress_model_get_type(m);
     (void)stress_model_get_plane(m);
+    (void)stress_model_get_input_length_unit(m);
+    (void)stress_model_get_input_force_unit(m);
+    (void)stress_model_get_input_angle_unit(m);
+    (void)stress_model_get_output_length_unit(m);
+    (void)stress_model_get_output_force_unit(m);
+    (void)stress_model_get_output_angle_unit(m);
     (void)stress_model_get_max_joints(m);
     (void)stress_model_get_max_members(m);
     (void)stress_model_get_max_joint_loads(m);
@@ -548,6 +554,15 @@ int main(int argc, char** argv) {
         "LOADING TEMP\nMEMBER LOADS\n1 TEMPERATURE 30.0\n"
         "JOINT DISPLACEMENTS\n2 FORCE Y -0.01\n"
         "LOADING COMBINATION COMB1\n1 1.2 2 1.0\nSOLVE\n",
+        "TYPE PLANE FRAME XY\nUNITS FEET KIPS GRADS\nCONSTANTS E 4176000\n"
+        "JOINT COOR\n1 0 0 SUPPORT\n2 10 0\nMEMB INCI\n1 1 2 BETA 200\n"
+        "INPUT UNITS INCHES KIPS DEGREES\nMEMBER PROPERTIES\n"
+        "1 AISC W14X90 TOP 12 1 BOTTOM 10 0.5\n"
+        "OUTPUT UNITS METERS MTONS\nJOINT LOADS\n2 FORCE Y -10\nSOLVE\n",
+        "TYPE PLANE FRAME XY\nUNITS INCHES KIPS\nCONSTANTS E 29000\n"
+        "JOINT COOR\n1 0 0 SUPPORT\n2 100 0\n3 200 0\nMEMB INCI\n1 1 2\n2 2 3\n"
+        "MEMBER PROPERTIES\n1 GIRDER 10 1 20 0.5 10 1\n2 ANGLE 6 4 1/2\n"
+        "JOINT LOADS\n3 FORCE Y -5\nSOLVE\n",
         "TYPE PLANE GRID\nCONSTANTS\nE 2.0e7 1 THRU 1\nE 1.0e7 ALL BUT 1\n"
         "JOINT COOR\n1 4 0 SUPPORT\n2 0 0\n3 -4 0\nMEMB INCI\n1 1 2\n2 2 3\n"
         "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1e-3 IX 1e-3\n"

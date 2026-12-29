@@ -42,6 +42,44 @@ typedef enum StressError {
     STRESS_ERR_SINGULAR
 } StressError;
 
+typedef enum StressLengthUnit {
+    STRESS_LEN_INCHES = 0,
+    STRESS_LEN_FEET   = 1,
+    STRESS_LEN_CM     = 2,
+    STRESS_LEN_METERS = 3
+} StressLengthUnit;
+
+typedef enum StressForceUnit {
+    STRESS_FORCE_LBS   = 0,
+    STRESS_FORCE_KIPS  = 1,
+    STRESS_FORCE_TONS  = 2,
+    STRESS_FORCE_KG    = 3,
+    STRESS_FORCE_MTONS = 4
+} StressForceUnit;
+
+typedef enum StressAngleUnit {
+    STRESS_ANGLE_DEGREES = 0,
+    STRESS_ANGLE_GRADS   = 1
+} StressAngleUnit;
+
+typedef enum StressDimMode {
+    STRESS_DIM_L_OVER_F  = 1, /* Mode 1: L^a / F^b */
+    STRESS_DIM_F_OVER_L  = 2, /* Mode 2: F^b / L^a */
+    STRESS_DIM_L_TIMES_F = 3, /* Mode 3: L^a * F^b */
+    STRESS_DIM_ANGLE     = 4  /* Mode 4/5: angle f_A */
+} StressDimMode;
+
+typedef struct StressSectionProps {
+    double ax;
+    double ay;
+    double az;
+    double ix;
+    double iy;
+    double iz;
+    double y_bar;
+    double x_bar;
+} StressSectionProps;
+
 typedef struct Joint Joint;
 typedef struct Member Member;
 typedef struct JointLoad JointLoad;
@@ -241,8 +279,52 @@ STRESS_API int stress_model_update_member_load(StressModel* model, int index, in
                                                char type, const double vals[4]);
 STRESS_API int stress_model_delete_member_load(StressModel* model, int index);
 
-/* Output formatting helpers */
+/* Output formatting & unit/section helpers */
 STRESS_API double stress_snap_zero(double value, int n_dec);
+
+STRESS_API double stress_convert_value(
+    double val, int len_exp, int force_exp, StressDimMode mode,
+    StressLengthUnit from_len, StressForceUnit from_force, StressAngleUnit from_ang,
+    StressLengthUnit to_len, StressForceUnit to_force, StressAngleUnit to_ang);
+
+STRESS_API int stress_section_girder(
+    double bt, double tt, double hw, double tw, double bb, double tb,
+    StressSectionProps* out);
+STRESS_API int stress_section_channel(
+    double bt, double tt, double hw, double tw, double bb, double tb,
+    StressSectionProps* out);
+STRESS_API int stress_section_angle(
+    double la, double lb, double t, StressSectionProps* out);
+STRESS_API int stress_section_aisc(
+    const char* designation, double bt, double tt, double bb, double tb,
+    StressLengthUnit len_unit, StressSectionProps* out);
+
+/* Model unit getters/setters & parametric/AISC member section mutators */
+STRESS_API StressLengthUnit stress_model_get_input_length_unit(const StressModel* model);
+STRESS_API StressForceUnit stress_model_get_input_force_unit(const StressModel* model);
+STRESS_API StressAngleUnit stress_model_get_input_angle_unit(const StressModel* model);
+STRESS_API StressLengthUnit stress_model_get_output_length_unit(const StressModel* model);
+STRESS_API StressForceUnit stress_model_get_output_force_unit(const StressModel* model);
+STRESS_API StressAngleUnit stress_model_get_output_angle_unit(const StressModel* model);
+
+STRESS_API int stress_model_set_units(
+    StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
+STRESS_API int stress_model_set_input_units(
+    StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
+STRESS_API int stress_model_set_output_units(
+    StressModel* model, StressLengthUnit len_u, StressForceUnit force_u, StressAngleUnit ang_u);
+
+STRESS_API int stress_model_set_member_section_girder(
+    StressModel* model, int index,
+    double bt, double tt, double hw, double tw, double bb, double tb);
+STRESS_API int stress_model_set_member_section_channel(
+    StressModel* model, int index,
+    double bt, double tt, double hw, double tw, double bb, double tb);
+STRESS_API int stress_model_set_member_section_angle(
+    StressModel* model, int index, double la, double lb, double t);
+STRESS_API int stress_model_set_member_section_aisc(
+    StressModel* model, int index, const char* designation,
+    double bt, double tt, double bb, double tb);
 
 #ifdef __cplusplus
 }

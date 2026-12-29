@@ -1876,6 +1876,198 @@ static void test_all_seven_member_load_types(void) {
     }
 }
 
+static void test_dimensional_unit_conversions(void) {
+    /* 1. Exact DOS conversion factors */
+    CHECK(approx(stress_convert_value(1.0, 1, 0, STRESS_DIM_L_OVER_F,
+                 STRESS_LEN_FEET, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_INCHES, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES), 12.0, 1e-12));
+    CHECK(approx(stress_convert_value(1.0, 1, 0, STRESS_DIM_L_OVER_F,
+                 STRESS_LEN_FEET, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_CM, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES), 30.48, 1e-12));
+    CHECK(approx(stress_convert_value(1.0, 1, 0, STRESS_DIM_L_OVER_F,
+                 STRESS_LEN_FEET, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_METERS, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES), 0.3048, 1e-12));
+    CHECK(approx(stress_convert_value(1.0, 0, 1, STRESS_DIM_F_OVER_L,
+                 STRESS_LEN_INCHES, STRESS_FORCE_KG, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_INCHES, STRESS_FORCE_LBS, STRESS_ANGLE_DEGREES), 2.205, 1e-12));
+    CHECK(approx(stress_convert_value(1.0, 0, 1, STRESS_DIM_F_OVER_L,
+                 STRESS_LEN_INCHES, STRESS_FORCE_MTONS, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_INCHES, STRESS_FORCE_LBS, STRESS_ANGLE_DEGREES), 2205.0, 1e-12));
+    CHECK(approx(stress_convert_value(1.0, 0, 1, STRESS_DIM_F_OVER_L,
+                 STRESS_LEN_INCHES, STRESS_FORCE_MTONS, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_INCHES, STRESS_FORCE_TONS, STRESS_ANGLE_DEGREES), 1.1025, 1e-12));
+    CHECK(approx(stress_convert_value(1.0, 0, 1, STRESS_DIM_F_OVER_L,
+                 STRESS_LEN_INCHES, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES,
+                 STRESS_LEN_INCHES, STRESS_FORCE_TONS, STRESS_ANGLE_DEGREES), 0.5, 1e-12));
+    CHECK(approx(stress_convert_value(100.0, 0, 0, STRESS_DIM_ANGLE,
+                 STRESS_LEN_INCHES, STRESS_FORCE_KIPS, STRESS_ANGLE_GRADS,
+                 STRESS_LEN_INCHES, STRESS_FORCE_KIPS, STRESS_ANGLE_DEGREES), 90.0, 1e-12));
+
+    /* 2. Physical parity across unit systems + mid-deck UNITS + OUTPUT UNITS */
+    /* Cantilever L=10 ft (120 in, 3.048 m), E=29000 ksi, IZ=1000 in^4, P=10 kips */
+    const char* dat_in =
+        "TYPE PLANE FRAME XY\n"
+        "UNITS INCHES KIPS DEGREES\n"
+        "CONSTANTS E 29000.0\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 120 0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AX 20.0 IZ 1000.0\n"
+        "JOINT LOADS\n"
+        "2 FORCE Y -10.0\n"
+        "SOLVE\n";
+    const char* dat_mixed =
+        "TYPE PLANE FRAME XY\n"
+        "UNITS FEET KIPS GRADS\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 10 0\n"
+        "MEMB INCI\n"
+        "1 1 2 BETA 400\n"
+        "INPUT UNITS INCHES KIPS GRADS\n"
+        "CONSTANTS E 29000.0\n"
+        "MEMBER PROPERTIES\n"
+        "1 AX 20.0 IZ 1000.0\n"
+        "INPUT UNITS FEET KIPS DEGREES\n"
+        "JOINT LOADS\n"
+        "2 FORCE Y -10.0\n"
+        "OUTPUT UNITS INCHES LBS\n"
+        "SOLVE\n";
+    StressModel* m1 = load_from_string(dat_in);
+    StressModel* m2 = load_from_string(dat_mixed);
+    CHECK(m1 && stress_solve(m1) == 0);
+    CHECK(m2 && stress_solve(m2) == 0);
+    CHECK(stress_model_get_output_length_unit(m2) == STRESS_LEN_INCHES);
+    CHECK(stress_model_get_output_force_unit(m2) == STRESS_FORCE_LBS);
+    const double* d1 = stress_model_get_displacements_6(m1);
+    const double* d2 = stress_model_get_displacements_6(m2);
+    const double* r1 = stress_model_get_reactions_6(m1);
+    const double* r2 = stress_model_get_reactions_6(m2);
+    CHECK(approx(d1[6 + 1], d2[6 + 1], 1e-10));
+    CHECK(approx(r1[1] * 1000.0, r2[1], 1e-7));
+    CHECK(approx(r1[5] * 1000.0, r2[5], 1e-6));
+    stress_free(m1);
+    stress_free(m2);
+}
+
+static void test_parametric_sections_girder_channel_angle(void) {
+    /* Symmetric I-girder: 10x1 top, 20x0.5 web, 10x1 bottom */
+    StressSectionProps gp;
+    CHECK(stress_section_girder(10.0, 1.0, 20.0, 0.5, 10.0, 1.0, &gp) == 0);
+    CHECK(approx(gp.ax, 30.0, 1e-12));
+    CHECK(approx(gp.y_bar, 11.0, 1e-12));
+    double expected_iz = 2.0 * (10.0 / 12.0 + 10.0 * 10.5 * 10.5) + (0.5 * 8000.0 / 12.0);
+    double expected_iy = 2.0 * (1000.0 / 12.0) + (20.0 * 0.125 / 12.0);
+    CHECK(approx(gp.iz, expected_iz, 1e-9));
+    CHECK(approx(gp.iy, expected_iy, 1e-9));
+    CHECK(approx(gp.ix, expected_iz + expected_iy, 1e-9));
+
+    /* Channel: 3x0.5 flanges, 11x0.5 web */
+    StressSectionProps cp;
+    CHECK(stress_section_channel(3.0, 0.5, 11.0, 0.5, 3.0, 0.5, &cp) == 0);
+    CHECK(approx(cp.ax, 8.5, 1e-12));
+    CHECK(approx(cp.y_bar, 6.0, 1e-12));
+    CHECK(approx(cp.x_bar, (3.0 * 1.5 + 5.5 * 0.25) / 8.5, 1e-12));
+
+    /* Angle L 6 x 4 x 1/2 */
+    StressSectionProps ap;
+    CHECK(stress_section_angle(6.0, 4.0, 0.5, &ap) == 0);
+    CHECK(approx(ap.ax, 4.75, 1e-12));
+    CHECK(approx(ap.x_bar, 4.6875 / 4.75, 1e-12));
+    CHECK(approx(ap.y_bar, 9.4375 / 4.75, 1e-12));
+    double ang_iz_ref = (0.5 * 216.0 / 12.0 + 3.0 * (3.0 - ap.y_bar) * (3.0 - ap.y_bar)) +
+                        (3.5 * 0.125 / 12.0 + 1.75 * (0.25 - ap.y_bar) * (0.25 - ap.y_bar));
+    double ang_iy_ref = (6.0 * 0.125 / 12.0 + 3.0 * (0.25 - ap.x_bar) * (0.25 - ap.x_bar)) +
+                        (0.5 * 42.875 / 12.0 + 1.75 * (2.25 - ap.x_bar) * (2.25 - ap.x_bar));
+    CHECK(approx(ap.iz, ang_iz_ref, 1e-12) && approx(ap.iz, 17.396, 1e-2));
+    CHECK(approx(ap.iy, ang_iy_ref, 1e-12) && approx(ap.iy, 6.270, 1e-2));
+    CHECK(approx(ap.ix, ap.iy + ap.iz, 1e-12));
+
+    /* .DAT GIRDER, CHANNEL (4-param), ANGLE (fraction) */
+    const char* dat =
+        "TYPE PLANE FRAME XY\n"
+        "UNITS INCHES KIPS\n"
+        "CONSTANTS E 29000.0\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 120 0\n"
+        "3 240 0\n"
+        "4 360 0\n"
+        "MEMB INCI\n"
+        "1 1 2\n2 2 3\n3 3 4\n"
+        "MEMBER PROPERTIES\n"
+        "1 GIRDER 10 1 20 0.5 10 1\n"
+        "2 CHANNEL 12 3 0.5 0.5\n"
+        "3 ANGLE 6 4 1/2\n"
+        "JOINT LOADS\n"
+        "4 FORCE Y -1.0\n"
+        "SOLVE\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m && stress_solve(m) == 0);
+    CHECK(approx(stress_member_get_ax(stress_model_get_member(m, 0)), 30.0, 1e-10));
+    CHECK(approx(stress_member_get_ax(stress_model_get_member(m, 1)), 8.5, 1e-10));
+    CHECK(approx(stress_member_get_ax(stress_model_get_member(m, 2)), 4.75, 1e-10));
+    stress_free(m);
+}
+
+static void test_aisc_shapes_and_cover_plates(void) {
+    StressSectionProps sp;
+    /* All 7 AISC series lookup */
+    CHECK(stress_section_aisc("W14X90", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 26.5, 1e-9) && approx(sp.iz, 999.0, 1e-9));
+    CHECK(stress_section_aisc("M 10 9", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 2.65, 1e-9));
+    CHECK(stress_section_aisc("S12X35", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.iz, 229.0, 1e-9));
+    CHECK(stress_section_aisc("HP12X53", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 15.5, 1e-9));
+    CHECK(stress_section_aisc("C12X20.7", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 6.09, 1e-9));
+    CHECK(stress_section_aisc("MC12X31", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 9.12, 1e-9));
+    CHECK(stress_section_aisc("L6X4X1/2", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 4.75, 1e-9));
+    CHECK(stress_section_aisc("L 6 16.2", 0, 0, 0, 0, STRESS_LEN_INCHES, &sp) == 0);
+    CHECK(approx(sp.ax, 4.75, 1e-9));
+
+    /* Unit conversion to FEET */
+    CHECK(stress_section_aisc("W14X90", 0, 0, 0, 0, STRESS_LEN_FEET, &sp) == 0);
+    CHECK(approx(sp.ax, 26.5 / 144.0, 1e-10));
+    CHECK(approx(sp.iz, 999.0 / (144.0 * 144.0), 1e-10));
+
+    /* Symmetric cover plates on W14X90: top & bottom 12 x 1 */
+    CHECK(stress_section_aisc("W14X90", 12.0, 1.0, 12.0, 1.0, STRESS_LEN_INCHES, &sp) == 0);
+    double d_c = 0.5 * 14.02 + 0.5;
+    double exp_iz = 999.0 + 2.0 * (12.0 / 12.0 + 12.0 * d_c * d_c);
+    CHECK(approx(sp.ax, 26.5 + 24.0, 1e-9));
+    CHECK(approx(sp.iz, exp_iz, 1e-9));
+    CHECK(approx(sp.iy, 362.0 + 2.0 * (144.0), 1e-9));
+
+    /* .DAT AISC with COVER plates */
+    const char* dat =
+        "TYPE PLANE FRAME XY\n"
+        "UNITS INCHES KIPS\n"
+        "CONSTANTS E 29000.0\n"
+        "JOINT COOR\n"
+        "1 0 0 SUPPORT\n"
+        "2 120 0\n"
+        "MEMB INCI\n"
+        "1 1 2\n"
+        "MEMBER PROPERTIES\n"
+        "1 AISC W14X90 COVER 12 1\n"
+        "JOINT LOADS\n"
+        "2 FORCE Y -10.0\n"
+        "SOLVE\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m && stress_solve(m) == 0);
+    CHECK(approx(stress_member_get_ax(stress_model_get_member(m, 0)), 50.5, 1e-9));
+    CHECK(approx(stress_member_get_iz(stress_model_get_member(m, 0)), exp_iz, 1e-9));
+    stress_free(m);
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -1900,6 +2092,9 @@ int main(void) {
     test_multiple_load_cases_and_combine();
     test_prescribed_support_displacements();
     test_all_seven_member_load_types();
+    test_dimensional_unit_conversions();
+    test_parametric_sections_girder_channel_angle();
+    test_aisc_shapes_and_cover_plates();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();
