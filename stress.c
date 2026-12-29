@@ -33,6 +33,9 @@ struct Member {
     unsigned int release_mask; // bits 0..5 start FX..MZ, bits 6..11 end FX..MZ
     int has_segments;
     int segments;
+    StressSectionKind section_kind;
+    char section_name[32];
+    double section_dims[6];
 };
 
 struct JointLoad {
@@ -125,6 +128,8 @@ struct StressModel {
     int base_units_locked;
     int out_units_explicit;
     int segments;
+    char title[128];
+    unsigned int tabulate_mask;
 
     size_t num_equations;
     size_t half_bandwidth;
@@ -221,6 +226,7 @@ StressModel* stress_create(void) {
     model->base_len = model->in_len = model->out_len = STRESS_LEN_INCHES;
     model->base_force = model->in_force = model->out_force = STRESS_FORCE_KIPS;
     model->base_ang = model->in_ang = model->out_ang = STRESS_ANGLE_DEGREES;
+    model->tabulate_mask = STRESS_TAB_ALL;
     return model;
 }
 
@@ -272,13 +278,13 @@ static int ci_prefix4(const char* tok, const char* prefix4) {
 
 static int next_token(const char** p, char* out, size_t cap) {
     const char* s = *p;
-    while (*s && isspace((unsigned char)*s)) s++;
+    while (*s && (isspace((unsigned char)*s) || *s == ',')) s++;
     if (*s == '\0') {
         *p = s;
         return 0;
     }
     size_t len = 0;
-    while (*s && !isspace((unsigned char)*s)) {
+    while (*s && !isspace((unsigned char)*s) && *s != ',') {
         if (len + 1 < cap) out[len++] = *s;
         s++;
     }
@@ -479,6 +485,8 @@ static void reset_model(StressModel* model) {
     model->base_units_locked = 0;
     model->out_units_explicit = 0;
     model->segments = 0;
+    model->title[0] = '\0';
+    model->tabulate_mask = STRESS_TAB_ALL;
 }
 
 typedef struct {
@@ -537,32 +545,121 @@ static int read_line_dyn(LineSource* src, char** buf, size_t* cap) {
 
 typedef struct {
     int start, end;
+    int has_thru;
+    int is_all;
+    int ex_start, ex_end;
+} EntityRange;
+
+static int parse_entity_range(StressModel* model, const char** p, int line_no, EntityRange* out) {
+    memset(out, 0, sizeof(*out));
+    out->ex_start = 1;
+    out->ex_end = 0;
+    char tok[64];
+    const char* save = *p;
+    if (!next_token(p, tok, sizeof(tok))) return 0;
+    if (ci_eq(tok, "ALL")) {
+        out->is_all = 1;
+        out->start = 0;
+        out->end = INT_MAX;
+        out->has_thru = 1;
+        char nxt[64];
+        const char* p_chk = *p;
+        if (next_token(&p_chk, nxt, sizeof(nxt)) &&
+            (ci_eq(nxt, "BUT") || ci_prefix4(nxt, "EXCE"))) {
+            next_token(p, nxt, sizeof(nxt));
+            if (!next_token(p, nxt, sizeof(nxt))) {
+                set_error(model, STRESS_ERR_SYNTAX, "Missing ID after ALL BUT on line %d", line_no);
+                return -1;
+            }
+            char* ep = NULL;
+            long e1 = strtol(nxt, &ep, 10);
+            if (ep == nxt || *ep != '\0' || e1 < 0 || e1 > INT_MAX) {
+                set_error(model, STRESS_ERR_SYNTAX, "Invalid ID '%s' after ALL BUT on line %d", nxt, line_no);
+                return -1;
+            }
+            long e2 = e1;
+            const char* p_chk2 = *p;
+            if (next_token(&p_chk2, nxt, sizeof(nxt)) && ci_eq(nxt, "THRU")) {
+                next_token(p, nxt, sizeof(nxt));
+                if (!next_token(p, nxt, sizeof(nxt))) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU on line %d", line_no);
+                    return -1;
+                }
+                e2 = strtol(nxt, &ep, 10);
+                if (ep == nxt || *ep != '\0' || e1 > e2 || e2 > INT_MAX) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range on line %d", line_no);
+                    return -1;
+                }
+            }
+            out->ex_start = (int)e1;
+            out->ex_end = (int)e2;
+        }
+        return 1;
+    }
+    char* ep = NULL;
+    long s_id = strtol(tok, &ep, 10);
+    if (ep == tok || *ep != '\0' || s_id < 0 || s_id > INT_MAX) {
+        *p = save;
+        return 0;
+    }
+    out->start = (int)s_id;
+    out->end = (int)s_id;
+    char nxt[64];
+    const char* p_chk3 = *p;
+    if (next_token(&p_chk3, nxt, sizeof(nxt)) && ci_eq(nxt, "THRU")) {
+        next_token(p, nxt, sizeof(nxt));
+        out->has_thru = 1;
+        if (!next_token(p, nxt, sizeof(nxt))) {
+            set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU on line %d", line_no);
+            return -1;
+        }
+        long e_id = strtol(nxt, &ep, 10);
+        if (ep == nxt || *ep != '\0' || s_id > e_id || e_id > INT_MAX) {
+            set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range on line %d", line_no);
+            return -1;
+        }
+        out->end = (int)e_id;
+    }
+    return 1;
+}
+
+static int entity_in_range(int id, const EntityRange* r) {
+    if (id < r->start || id > r->end) return 0;
+    if (id >= r->ex_start && id <= r->ex_end) return 0;
+    return 1;
+}
+
+typedef struct {
+    EntityRange range;
     int has_ax, has_ay, has_az;
     int has_ix, has_iy, has_iz;
     int has_beta;
     int has_segments;
+    int has_sec_meta;
     double ax, ay, az;
     double ix, iy, iz;
     double beta;
     int segments;
+    StressSectionKind section_kind;
+    char section_name[32];
+    double section_dims[6];
 } PropRule;
 
 typedef struct {
-    int start, end;
+    EntityRange range;
     int rel[6];
     int has_spring[6];
     double spring[6];
 } ReleaseRule;
 
 typedef struct {
-    int start, end;
-    int has_thru;
+    EntityRange range;
     size_t case_idx;
     MemberLoad ml;
 } MloadRule;
 
 typedef struct {
-    int start, end;
+    EntityRange range;
     int start_rel[6];
     int end_rel[6];
 } MembReleaseRule;
@@ -1546,13 +1643,15 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
     MloadRule* mload_rules = NULL;
     int num_mload_rules = 0, max_mload_rules = 0;
     int seen_explicit_load_header = 0;
+    int seen_tabulate_subset = 0;
 
     int rc = 0;
     int rstat;
     while ((rstat = read_line_dyn(src, &line, &line_cap)) > 0) {
         line_no++;
         trim(line);
-        if (line[0] == 0 || line[0] == '*') continue;
+        if (line[0] == 0 || line[0] == '*' || line[0] == '$' ||
+            line[0] == ';' || line[0] == '#') continue;
 
         const char* scan = line;
         char t1[64] = "", t2[64] = "";
@@ -1560,7 +1659,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         const char* after_t1 = scan;
         next_token(&scan, t2, sizeof(t2));
 
-        if (ci_eq(t1, "SOLVE") || ci_prefix4(t1, "FINI")) break;
+        if (ci_prefix4(t1, "SOLV") || ci_prefix4(t1, "FINI")) break;
 
         if (ci_eq(t1, "TYPE")) {
             const char* tp = after_t1;
@@ -1632,12 +1731,32 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "INCI")) { snprintf(section, sizeof(section), "INCI"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "PROP")) { snprintf(section, sizeof(section), "PROP"); continue; }
         if (ci_prefix4(t1, "MEMB") && ci_prefix4(t2, "SEGM")) { snprintf(section, sizeof(section), "MSEG"); continue; }
-        if (ci_prefix4(t1, "SEGM") || (ci_prefix4(t1, "NUMB") && ci_prefix4(t2, "OF"))) {
-            const char* sp = ci_prefix4(t1, "SEGM") ? after_t1 : scan;
+        if (ci_prefix4(t1, "METH") || ci_prefix4(t1, "EJEC") ||
+            ci_eq(t1, "PLOT") || ci_prefix4(t1, "SELE")) {
+            section[0] = '\0';
+            continue;
+        }
+        if (ci_prefix4(t1, "SEGM") || ci_prefix4(t1, "NUMB")) {
+            const char* sp = after_t1;
             if (ci_prefix4(t1, "NUMB")) {
-                char nxt[64];
-                if (peek_const_token(sp, nxt, sizeof(nxt)) && ci_prefix4(nxt, "SEGM")) {
-                    next_token(&sp, nxt, sizeof(nxt));
+                char kind[64] = "";
+                if (!next_token(&sp, kind, sizeof(kind))) continue;
+                if (ci_eq(kind, "OF")) {
+                    if (!next_token(&sp, kind, sizeof(kind))) continue;
+                }
+                if (!ci_prefix4(kind, "SEGM")) {
+                    char cnt_tok[64] = "";
+                    if (next_token(&sp, cnt_tok, sizeof(cnt_tok))) {
+                        char* ep = NULL;
+                        long cnt = strtol(cnt_tok, &ep, 10);
+                        if (ep == cnt_tok || *ep != '\0' || cnt < 0 || cnt > INT_MAX) {
+                            set_error(model, STRESS_ERR_SYNTAX,
+                                      "Invalid NUMBER count '%s' on line %d", cnt_tok, line_no);
+                            rc = -1; break;
+                        }
+                    }
+                    section[0] = '\0';
+                    continue;
                 }
             }
             char ntok[64];
@@ -1651,25 +1770,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count '%s' on line %d", ntok, line_no);
                 rc = -1; break;
             }
-            char mtok[64];
-            if (!next_token(&sp, mtok, sizeof(mtok)) || ci_eq(mtok, "ALL")) {
+            EntityRange er = {0};
+            int er_rc = parse_entity_range(model, &sp, line_no, &er);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0 || (er.is_all && er.ex_end < er.ex_start)) {
                 model->segments = (int)nval;
             } else {
-                long s_id = strtol(mtok, &ep, 10);
-                if (ep == mtok || *ep != '\0' || s_id < 0 || s_id > INT_MAX) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Invalid member ID '%s' in SEGMENTS on line %d", mtok, line_no);
-                    rc = -1; break;
-                }
-                long e_id = s_id;
-                if (next_token(&sp, mtok, sizeof(mtok)) && ci_eq(mtok, "THRU")) {
-                    if (!next_token(&sp, mtok, sizeof(mtok)) ||
-                        (e_id = strtol(mtok, &ep, 10), ep == mtok || *ep != '\0' || s_id > e_id)) {
-                        set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in SEGMENTS on line %d", line_no);
-                        rc = -1; break;
-                    }
-                }
                 PropRule pr = {0};
-                pr.start = (int)s_id; pr.end = (int)e_id;
+                pr.range = er;
                 pr.has_segments = 1; pr.segments = (int)nval;
                 if (ensure_capacity((void**)&prop_rules, &max_prop_rules, num_prop_rules, sizeof(PropRule)) != 0) {
                     set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating segment rules");
@@ -1709,7 +1817,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     if (ep != chk && *ep == '\0' && isfinite(v)) fac = v;
                 }
                 MloadRule mr = {0};
-                mr.start = 0; mr.end = INT_MAX; mr.has_thru = 1;
+                mr.range.start = 0; mr.range.end = INT_MAX; mr.range.has_thru = 1;
+                mr.range.is_all = 1; mr.range.ex_start = 1; mr.range.ex_end = 0;
                 mr.case_idx = model->active_case;
                 mr.ml.axis = ax; mr.ml.type = 'W'; mr.ml.num_vals = 1; mr.ml.vals[0] = fac;
                 if (ensure_capacity((void**)&mload_rules, &max_mload_rules,
@@ -1764,7 +1873,42 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             section[0] = '\0';
             continue;
         }
-        if (ci_prefix4(t1, "STRU") || ci_prefix4(t1, "TABU") || ci_prefix4(t1, "PRIN")) {
+        if (ci_prefix4(t1, "STRU")) {
+            const char* tp = after_t1;
+            while (*tp && isspace((unsigned char)*tp)) tp++;
+            snprintf(model->title, sizeof(model->title), "%.127s", tp);
+            trim(model->title);
+            section[0] = '\0';
+            continue;
+        }
+        if (ci_prefix4(t1, "TABU") || ci_prefix4(t1, "PRIN")) {
+            const char* tp = after_t1;
+            char tok[64];
+            unsigned int line_mask = 0;
+            int saw_all = 0;
+            while (next_token(&tp, tok, sizeof(tok))) {
+                if (ci_eq(tok, "ALL")) {
+                    saw_all = 1;
+                    line_mask = STRESS_TAB_ALL;
+                } else if (ci_prefix4(tok, "DISP")) {
+                    line_mask |= STRESS_TAB_DISPLACEMENTS;
+                } else if (ci_prefix4(tok, "REAC")) {
+                    line_mask |= STRESS_TAB_REACTIONS;
+                } else if (ci_prefix4(tok, "FORC") || ci_prefix4(tok, "DIST")) {
+                    line_mask |= STRESS_TAB_FORCES;
+                }
+            }
+            if (saw_all) {
+                model->tabulate_mask = STRESS_TAB_ALL;
+                seen_tabulate_subset = 0;
+            } else if (line_mask != 0) {
+                if (!seen_tabulate_subset) {
+                    model->tabulate_mask = line_mask;
+                    seen_tabulate_subset = 1;
+                } else {
+                    model->tabulate_mask |= line_mask;
+                }
+            }
             section[0] = '\0';
             continue;
         }
@@ -1855,9 +1999,6 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             section[0] = '\0';
             continue;
         }
-
-        // Skip non-numeric lines in sections (like header commands)
-        if (!isdigit((unsigned char)line[0])) continue;
 
         if (strcmp(section, "COOR") == 0) {
             const char* p = line;
@@ -1995,20 +2136,34 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         } else if (strcmp(section, "INCI") == 0) {
             const char* p = line;
             char t_id[64], t_j1[64], t_j2[64], tok[64];
-            if (next_token(&p, t_id, sizeof(t_id)) &&
-                next_token(&p, t_j1, sizeof(t_j1)) &&
-                next_token(&p, t_j2, sizeof(t_j2))) {
-                char* ep = NULL;
-                long mid_l = strtol(t_id, &ep, 10);
-                if (ep == t_id || *ep != '\0') continue;
+            if (!next_token(&p, t_id, sizeof(t_id))) continue;
+            char* ep = NULL;
+            long mid_s = strtol(t_id, &ep, 10);
+            if (ep == t_id || *ep != '\0') continue;
+            long mid_e = mid_s;
+            int has_thru = 0;
+            if (!next_token(&p, t_j1, sizeof(t_j1))) continue;
+            if (ci_eq(t_j1, "THRU")) {
+                has_thru = 1;
+                char t_end[64];
+                if (!next_token(&p, t_end, sizeof(t_end))) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU on line %d", line_no);
+                    rc = -1; break;
+                }
+                mid_e = strtol(t_end, &ep, 10);
+                if (ep == t_end || *ep != '\0' || mid_s > mid_e) {
+                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in INCI on line %d", line_no);
+                    rc = -1; break;
+                }
+                if (!next_token(&p, t_j1, sizeof(t_j1))) continue;
+            }
+            if (next_token(&p, t_j2, sizeof(t_j2))) {
                 long j1_l = strtol(t_j1, &ep, 10);
                 if (ep == t_j1 || *ep != '\0') continue;
                 long j2_l = strtol(t_j2, &ep, 10);
                 if (ep == t_j2 || *ep != '\0') continue;
-                Member m = {0};
-                m.id = (int)mid_l;
-                m.j1_id = (int)j1_l;
-                m.j2_id = (int)j2_l;
+                long j_inc = 1;
+                double beta_val = 0.0;
                 while (next_token(&p, tok, sizeof(tok))) {
                     if (ci_eq(tok, "BETA")) {
                         char b_tok[64];
@@ -2024,50 +2179,53 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                             rc = -1; break;
                         }
                         lock_base_units(model);
-                        m.beta = in_to_base(model, bv, 0, 0, STRESS_DIM_ANGLE);
+                        beta_val = in_to_base(model, bv, 0, 0, STRESS_DIM_ANGLE);
+                    } else if (has_thru && ci_eq(tok, "STEP")) {
+                        char s_tok[64];
+                        if (!next_token(&p, s_tok, sizeof(s_tok)) ||
+                            (j_inc = strtol(s_tok, &ep, 10), ep == s_tok || *ep != '\0')) {
+                            set_error(model, STRESS_ERR_SYNTAX, "Invalid STEP in INCI on line %d", line_no);
+                            rc = -1; break;
+                        }
+                    } else if (has_thru) {
+                        long v = strtol(tok, &ep, 10);
+                        if (ep != tok && *ep == '\0') j_inc = v;
                     }
                 }
                 if (rc != 0) break;
-                if (find_member_index(model, m.id) >= 0) {
-                    set_error(model, STRESS_ERR_DUPLICATE_ID,
-                              "Duplicate member ID %d on line %d", m.id, line_no);
-                    rc = -1; break;
+                for (long k = 0; k <= (mid_e - mid_s); k++) {
+                    Member m = {0};
+                    m.id = (int)(mid_s + k);
+                    m.j1_id = (int)(j1_l + k * j_inc);
+                    m.j2_id = (int)(j2_l + k * j_inc);
+                    m.beta = beta_val;
+                    if (find_member_index(model, m.id) >= 0) {
+                        set_error(model, STRESS_ERR_DUPLICATE_ID,
+                                  "Duplicate member ID %d on line %d", m.id, line_no);
+                        rc = -1; break;
+                    }
+                    if (ensure_capacity((void**)&model->members, &model->max_members,
+                                        model->num_members, sizeof(Member)) != 0) {
+                        set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating members");
+                        rc = -1; break;
+                    }
+                    model->members[model->num_members++] = m;
                 }
-                if (ensure_capacity((void**)&model->members, &model->max_members,
-                                    model->num_members, sizeof(Member)) != 0) {
-                    set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating members");
-                    rc = -1; break;
-                }
-                model->members[model->num_members++] = m;
+                if (rc != 0) break;
             }
         } else if (strcmp(section, "PROP") == 0) {
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
-            char* ep = NULL;
-            long s_id = strtol(tok, &ep, 10);
-            if (ep == tok || *ep != '\0') continue;
             PropRule pr = {0};
-            pr.start = (int)s_id;
-            pr.end = pr.start;
+            int er_rc = parse_entity_range(model, &p, line_no, &pr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
+            char tok[64];
+            char* ep = NULL;
             lock_base_units(model);
             while (next_token(&p, tok, sizeof(tok))) {
-                if (ci_eq(tok, "THRU")) {
-                    char end_tok[64];
-                    if (!next_token(&p, end_tok, sizeof(end_tok))) {
-                        set_error(model, STRESS_ERR_SYNTAX,
-                                  "Missing end ID after THRU on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    long e_id = strtol(end_tok, &ep, 10);
-                    if (ep == end_tok || *ep != '\0') {
-                        set_error(model, STRESS_ERR_SYNTAX,
-                                  "Invalid THRU end ID on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    pr.end = (int)e_id;
-                } else if (ci_prefix4(tok, "PRIS")) {
-                    /* PRISMATIC: subsequent AX/AY/AZ/IX/IY/IZ/BETA tokens */
+                if (ci_prefix4(tok, "PRIS")) {
+                    pr.has_sec_meta = 1;
+                    pr.section_kind = STRESS_SEC_PRISMATIC;
                     continue;
                 } else if (ci_prefix4(tok, "GIRD")) {
                     double vals[6] = {0};
@@ -2116,6 +2274,10 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     pr.ix = sp.ix; pr.has_ix = 1;
                     pr.iy = sp.iy; pr.has_iy = 1;
                     pr.iz = sp.iz; pr.has_iz = 1;
+                    pr.has_sec_meta = 1;
+                    pr.section_kind = STRESS_SEC_GIRDER;
+                    pr.section_name[0] = '\0';
+                    memcpy(pr.section_dims, vals, sizeof(vals));
                 } else if (ci_prefix4(tok, "CHAN")) {
                     double vals[6] = {0};
                     int cnt = 0;
@@ -2178,6 +2340,10 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     pr.ix = sp.ix; pr.has_ix = 1;
                     pr.iy = sp.iy; pr.has_iy = 1;
                     pr.iz = sp.iz; pr.has_iz = 1;
+                    pr.has_sec_meta = 1;
+                    pr.section_kind = STRESS_SEC_CHANNEL;
+                    pr.section_name[0] = '\0';
+                    memcpy(pr.section_dims, vals, sizeof(vals));
                 } else if (ci_prefix4(tok, "ANGL")) {
                     double vals[3] = {0};
                     int cnt = 0, has_kw = 0;
@@ -2220,6 +2386,13 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     pr.ix = sp.ix; pr.has_ix = 1;
                     pr.iy = sp.iy; pr.has_iy = 1;
                     pr.iz = sp.iz; pr.has_iz = 1;
+                    pr.has_sec_meta = 1;
+                    pr.section_kind = STRESS_SEC_ANGLE;
+                    pr.section_name[0] = '\0';
+                    memset(pr.section_dims, 0, sizeof(pr.section_dims));
+                    pr.section_dims[0] = vals[0];
+                    pr.section_dims[1] = vals[1];
+                    pr.section_dims[2] = vals[2];
                 } else if (ci_eq(tok, "AISC") || find_aisc_shape(tok) != NULL) {
                     char desig[64] = "";
                     if (ci_eq(tok, "AISC")) {
@@ -2326,6 +2499,12 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     pr.ix = sp.ix; pr.has_ix = 1;
                     pr.iy = sp.iy; pr.has_iy = 1;
                     pr.iz = sp.iz; pr.has_iz = 1;
+                    pr.has_sec_meta = 1;
+                    pr.section_kind = STRESS_SEC_AISC;
+                    snprintf(pr.section_name, sizeof(pr.section_name), "%.31s", desig);
+                    memset(pr.section_dims, 0, sizeof(pr.section_dims));
+                    pr.section_dims[0] = bt; pr.section_dims[1] = tt;
+                    pr.section_dims[2] = bb; pr.section_dims[3] = tb;
                 } else if (ci_eq(tok, "AX")) {
                     char v_tok[64];
                     if (next_token(&p, v_tok, sizeof(v_tok))) {
@@ -2413,39 +2592,23 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             prop_rules[num_prop_rules++] = pr;
         } else if (strcmp(section, "MSEG") == 0) {
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
-            char* ep = NULL;
-            long v0 = strtol(tok, &ep, 10);
-            if (ep == tok || *ep != '\0') continue;
+            PropRule pr = {0};
+            int er_rc = parse_entity_range(model, &p, line_no, &pr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
             char tok2[64];
+            char* ep = NULL;
             if (!next_token(&p, tok2, sizeof(tok2))) {
-                if (v0 < 0 || v0 > INT_MAX) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count on line %d", line_no);
-                    rc = -1; break;
+                if (!pr.range.has_thru && !pr.range.is_all) {
+                    model->segments = pr.range.start;
                 }
-                model->segments = (int)v0;
                 continue;
             }
-            long s_id = v0, e_id = v0, nval = -1;
-            if (ci_eq(tok2, "THRU")) {
-                if (!next_token(&p, tok2, sizeof(tok2)) ||
-                    (e_id = strtol(tok2, &ep, 10), ep == tok2 || *ep != '\0' || s_id > e_id)) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in MEMBER SEGMENTS on line %d", line_no);
-                    rc = -1; break;
-                }
-                if (!next_token(&p, tok2, sizeof(tok2))) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Missing SEGMENTS count on line %d", line_no);
-                    rc = -1; break;
-                }
-            }
-            nval = strtol(tok2, &ep, 10);
+            long nval = strtol(tok2, &ep, 10);
             if (ep == tok2 || *ep != '\0' || nval < 0 || nval > INT_MAX) {
                 set_error(model, STRESS_ERR_SYNTAX, "Invalid SEGMENTS count '%s' on line %d", tok2, line_no);
                 rc = -1; break;
             }
-            PropRule pr = {0};
-            pr.start = (int)s_id; pr.end = (int)e_id;
             pr.has_segments = 1; pr.segments = (int)nval;
             if (ensure_capacity((void**)&prop_rules, &max_prop_rules,
                                 num_prop_rules, sizeof(PropRule)) != 0) {
@@ -2456,32 +2619,16 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         } else if (strcmp(section, "RELE") == 0 || strcmp(section, "SPRI") == 0) {
             int is_spring_sec = (strcmp(section, "SPRI") == 0);
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
-            char* ep = NULL;
-            long s_id = strtol(tok, &ep, 10);
-            if (ep == tok || *ep != '\0') continue;
             ReleaseRule rr = {0};
-            rr.start = (int)s_id;
-            rr.end = rr.start;
+            int er_rc = parse_entity_range(model, &p, line_no, &rr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
+            char tok[64];
+            char* ep = NULL;
             char mode = '\0'; // 'F' or 'M'
             while (next_token(&p, tok, sizeof(tok))) {
                 int sp_comp = -1;
-                if (ci_eq(tok, "THRU")) {
-                    char end_tok[64];
-                    if (!next_token(&p, end_tok, sizeof(end_tok))) {
-                        set_error(model, STRESS_ERR_SYNTAX,
-                                  "Missing end ID after THRU on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    long e_id = strtol(end_tok, &ep, 10);
-                    if (ep == end_tok || *ep != '\0') {
-                        set_error(model, STRESS_ERR_SYNTAX,
-                                  "Invalid THRU end ID on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    rr.end = (int)e_id;
-                } else if (ci_prefix4(tok, "FORC")) {
+                if (ci_prefix4(tok, "FORC")) {
                     mode = 'F';
                 } else if (ci_prefix4(tok, "MOME")) {
                     mode = 'M';
@@ -2559,26 +2706,12 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             rele_rules[num_rele_rules++] = rr;
         } else if (strcmp(section, "JLOAD") == 0) {
             const char* p = line;
-            char id_tok[64], tok[64];
-            if (!next_token(&p, id_tok, sizeof(id_tok))) continue;
+            EntityRange er = {0};
+            int er_rc = parse_entity_range(model, &p, line_no, &er);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
+            char tok[64];
             char* ep = NULL;
-            long s_jid = strtol(id_tok, &ep, 10);
-            if (ep == id_tok || *ep != '\0') continue;
-            long e_jid = s_jid;
-            int has_thru = 0;
-            if (peek_const_token(p, tok, sizeof(tok)) && ci_eq(tok, "THRU")) {
-                next_token(&p, tok, sizeof(tok));
-                has_thru = 1;
-                if (!next_token(&p, tok, sizeof(tok))) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU in JOINT LOADS on line %d", line_no);
-                    rc = -1; break;
-                }
-                e_jid = strtol(tok, &ep, 10);
-                if (ep == tok || *ep != '\0' || s_jid > e_jid) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in JOINT LOADS on line %d", line_no);
-                    rc = -1; break;
-                }
-            }
             LoadCase* lc = active_load_case_mut(model);
             while (next_token(&p, tok, sizeof(tok))) {
                 char kind = '\0', axis = '\0';
@@ -2621,18 +2754,18 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     set_error(model, STRESS_ERR_LOAD, "Overflow converting joint load on line %d", line_no);
                     rc = -1; break;
                 }
-                if (!has_thru) {
+                if (!er.has_thru && !er.is_all) {
                     if (ensure_capacity((void**)&lc->joint_loads, &lc->max_joint_loads,
                                         lc->num_joint_loads, sizeof(JointLoad)) != 0) {
                         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joint loads");
                         rc = -1; break;
                     }
                     lc->joint_loads[lc->num_joint_loads++] = (JointLoad){
-                        .jid = (int)s_jid, .type = kind, .axis = axis, .magnitude = mag};
+                        .jid = er.start, .type = kind, .axis = axis, .magnitude = mag};
                 } else {
                     for (int j = 0; j < model->num_joints; j++) {
                         int jid = model->joints[j].id;
-                        if (jid >= s_jid && jid <= e_jid) {
+                        if (entity_in_range(jid, &er)) {
                             if (ensure_capacity((void**)&lc->joint_loads, &lc->max_joint_loads,
                                                 lc->num_joint_loads, sizeof(JointLoad)) != 0) {
                                 set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joint loads");
@@ -2648,26 +2781,12 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             if (rc != 0) break;
         } else if (strcmp(section, "JDISP") == 0) {
             const char* p = line;
-            char id_tok[64], tok[64];
-            if (!next_token(&p, id_tok, sizeof(id_tok))) continue;
+            EntityRange er = {0};
+            int er_rc = parse_entity_range(model, &p, line_no, &er);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
+            char tok[64];
             char* ep = NULL;
-            long s_jid = strtol(id_tok, &ep, 10);
-            if (ep == id_tok || *ep != '\0') continue;
-            long e_jid = s_jid;
-            int has_thru = 0;
-            if (peek_const_token(p, tok, sizeof(tok)) && ci_eq(tok, "THRU")) {
-                next_token(&p, tok, sizeof(tok));
-                has_thru = 1;
-                if (!next_token(&p, tok, sizeof(tok))) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU in JOINT DISPLACEMENTS on line %d", line_no);
-                    rc = -1; break;
-                }
-                e_jid = strtol(tok, &ep, 10);
-                if (ep == tok || *ep != '\0' || s_jid > e_jid) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range in JOINT DISPLACEMENTS on line %d", line_no);
-                    rc = -1; break;
-                }
-            }
             LoadCase* lc = active_load_case_mut(model);
             while (next_token(&p, tok, sizeof(tok))) {
                 char kind = '\0', axis = '\0';
@@ -2714,18 +2833,18 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     set_error(model, STRESS_ERR_LOAD, "Overflow converting joint displacement on line %d", line_no);
                     rc = -1; break;
                 }
-                if (!has_thru) {
+                if (!er.has_thru && !er.is_all) {
                     if (ensure_capacity((void**)&lc->joint_disps, &lc->max_joint_disps,
                                         lc->num_joint_disps, sizeof(JointDisp)) != 0) {
                         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joint displacements");
                         rc = -1; break;
                     }
                     lc->joint_disps[lc->num_joint_disps++] = (JointDisp){
-                        .jid = (int)s_jid, .type = kind, .axis = axis, .magnitude = mag};
+                        .jid = er.start, .type = kind, .axis = axis, .magnitude = mag};
                 } else {
                     for (int j = 0; j < model->num_joints; j++) {
                         int jid = model->joints[j].id;
-                        if (jid >= s_jid && jid <= e_jid) {
+                        if (entity_in_range(jid, &er)) {
                             if (ensure_capacity((void**)&lc->joint_disps, &lc->max_joint_disps,
                                                 lc->num_joint_disps, sizeof(JointDisp)) != 0) {
                                 set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating joint displacements");
@@ -2787,27 +2906,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             if (rc != 0) break;
         } else if (strcmp(section, "MDIST") == 0) {
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
-            char* ep = NULL;
-            long s_id = strtol(tok, &ep, 10);
-            if (ep == tok || *ep != '\0') continue;
             MloadRule mr = {0};
-            mr.start = (int)s_id; mr.end = mr.start; mr.case_idx = model->active_case;
+            int er_rc = parse_entity_range(model, &p, line_no, &mr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
+            mr.case_idx = model->active_case;
             mr.ml.axis = 'X'; mr.ml.type = 'D';
-            if (peek_const_token(p, tok, sizeof(tok)) && ci_eq(tok, "THRU")) {
-                next_token(&p, tok, sizeof(tok));
-                mr.has_thru = 1;
-                if (!next_token(&p, tok, sizeof(tok))) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU on line %d", line_no);
-                    rc = -1; break;
-                }
-                mr.end = (int)strtol(tok, &ep, 10);
-                if (ep == tok || *ep != '\0' || mr.start > mr.end) {
-                    set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range on line %d", line_no);
-                    rc = -1; break;
-                }
-            }
+            char tok[64];
+            char* ep = NULL;
             int cnt = 0;
             while (cnt < 12 && next_token(&p, tok, sizeof(tok))) {
                 double v = strtod(tok, &ep);
@@ -2835,28 +2941,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             mload_rules[num_mload_rules++] = mr;
         } else if (strcmp(section, "SELFW") == 0) {
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
             MloadRule mr = {0};
             mr.case_idx = model->active_case;
             mr.ml.axis = 'Y'; mr.ml.type = 'W'; mr.ml.num_vals = 1; mr.ml.vals[0] = 1.0;
+            char tok[64];
             char* ep = NULL;
-            long s_id = strtol(tok, &ep, 10);
-            if (ep != tok && *ep == '\0') {
-                mr.start = (int)s_id; mr.end = mr.start;
-                if (peek_const_token(p, tok, sizeof(tok)) && ci_eq(tok, "THRU")) {
-                    next_token(&p, tok, sizeof(tok));
-                    mr.has_thru = 1;
-                    if (!next_token(&p, tok, sizeof(tok))) {
-                        set_error(model, STRESS_ERR_SYNTAX, "Missing end ID after THRU on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    mr.end = (int)strtol(tok, &ep, 10);
-                    if (ep == tok || *ep != '\0' || mr.start > mr.end) {
-                        set_error(model, STRESS_ERR_SYNTAX, "Invalid THRU range on line %d", line_no);
-                        rc = -1; break;
-                    }
-                }
+            int er_rc = parse_entity_range(model, &p, line_no, &mr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc > 0) {
                 if (next_token(&p, tok, sizeof(tok))) {
                     char ax = (char)toupper((unsigned char)tok[0]);
                     if (tok[1] == '\0' && (ax == 'X' || ax == 'Y' || ax == 'Z')) {
@@ -2869,7 +2961,9 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     }
                 }
             } else {
-                mr.start = 0; mr.end = INT_MAX; mr.has_thru = 1;
+                if (!next_token(&p, tok, sizeof(tok))) continue;
+                mr.range.start = 0; mr.range.end = INT_MAX; mr.range.has_thru = 1; mr.range.is_all = 1;
+                mr.range.ex_start = 1; mr.range.ex_end = 0;
                 char ax = (char)toupper((unsigned char)tok[0]);
                 if (tok[1] == '\0' && (ax == 'X' || ax == 'Y' || ax == 'Z')) {
                     mr.ml.axis = ax;
@@ -2888,38 +2982,14 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             mload_rules[num_mload_rules++] = mr;
         } else if (strcmp(section, "MLOAD") == 0) {
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
-            char* ep = NULL;
-            long s_id = strtol(tok, &ep, 10);
-            if (ep == tok || *ep != '\0') continue;
             MloadRule mr = {0};
-            mr.start = (int)s_id;
-            mr.end = mr.start;
+            int er_rc = parse_entity_range(model, &p, line_no, &mr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
             mr.case_idx = model->active_case;
-
+            char tok[64];
+            char* ep = NULL;
             if (!next_token(&p, tok, sizeof(tok))) continue;
-            if (ci_eq(tok, "THRU")) {
-                mr.has_thru = 1;
-                if (!next_token(&p, tok, sizeof(tok))) {
-                    set_error(model, STRESS_ERR_SYNTAX,
-                              "Missing end ID after THRU on line %d", line_no);
-                    rc = -1; break;
-                }
-                long e_id = strtol(tok, &ep, 10);
-                if (ep == tok || *ep != '\0') {
-                    set_error(model, STRESS_ERR_SYNTAX,
-                              "Invalid THRU end ID on line %d", line_no);
-                    rc = -1; break;
-                }
-                mr.end = (int)e_id;
-                if (!next_token(&p, tok, sizeof(tok))) continue;
-            }
-            if (mr.start > mr.end) {
-                set_error(model, STRESS_ERR_SYNTAX,
-                          "Invalid THRU range %d..%d on line %d", mr.start, mr.end, line_no);
-                rc = -1; break;
-            }
 
             if (ci_prefix4(tok, "FORC")) {
                 char axis_str[16] = "", type_str[32] = "";
@@ -3129,31 +3199,15 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
             mload_rules[num_mload_rules++] = mr;
         } else if (strcmp(section, "MRELE") == 0) {
             const char* p = line;
-            char tok[64];
-            if (!next_token(&p, tok, sizeof(tok))) continue;
-            int s_id = 0;
-            if (parse_id_token(tok, &s_id) != 0) continue;
             MembReleaseRule mrr = {0};
-            mrr.start = s_id;
-            mrr.end = s_id;
+            int er_rc = parse_entity_range(model, &p, line_no, &mrr.range);
+            if (er_rc < 0) { rc = -1; break; }
+            if (er_rc == 0) continue;
+            char tok[64];
             int end_target = 0; /* 1 = START, 2 = END, 3 = BOTH */
             char mode = '\0';   /* 'F' or 'M' */
             while (next_token(&p, tok, sizeof(tok))) {
-                if (ci_eq(tok, "THRU")) {
-                    char end_tok[64];
-                    if (!next_token(&p, end_tok, sizeof(end_tok))) {
-                        set_error(model, STRESS_ERR_SYNTAX,
-                                  "Missing end ID after THRU on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    int e_id = 0;
-                    if (parse_id_token(end_tok, &e_id) != 0 || mrr.start > e_id) {
-                        set_error(model, STRESS_ERR_SYNTAX,
-                                  "Invalid THRU end ID on line %d", line_no);
-                        rc = -1; break;
-                    }
-                    mrr.end = e_id;
-                } else if (ci_prefix4(tok, "STAR")) {
+                if (ci_prefix4(tok, "STAR")) {
                     end_target = 1;
                     mode = '\0';
                 } else if (ci_eq(tok, "END")) {
@@ -3176,6 +3230,17 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         rc = -1; break;
                     }
                     mode = 'M';
+                } else if (end_target != 0 && strlen(tok) == 2 &&
+                           (toupper((unsigned char)tok[0]) == 'F' ||
+                            toupper((unsigned char)tok[0]) == 'M')) {
+                    int comp = dof_index_from_kind_axis(tok[0], tok[1]);
+                    if (comp < 0) {
+                        set_error(model, STRESS_ERR_SYNTAX,
+                                  "Invalid release '%s' in MEMBER RELEASES on line %d", tok, line_no);
+                        rc = -1; break;
+                    }
+                    if (end_target & 1) mrr.start_rel[comp] = 1;
+                    if (end_target & 2) mrr.end_rel[comp] = 1;
                 } else if (mode != '\0' && end_target != 0 && tok[1] == '\0') {
                     int comp = dof_index_from_kind_axis(mode, tok[0]);
                     if (comp < 0) {
@@ -3301,7 +3366,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         for (int r = 0; r < num_prop_rules; r++) {
             PropRule pr = prop_rules[r];
             for (int i = 0; i < model->num_members; i++) {
-                if (model->members[i].id >= pr.start && model->members[i].id <= pr.end) {
+                if (entity_in_range(model->members[i].id, &pr.range)) {
                     if (pr.has_ax) model->members[i].ax = pr.ax;
                     if (pr.has_ay) model->members[i].ay = pr.ay;
                     if (pr.has_az) model->members[i].az = pr.az;
@@ -3313,13 +3378,21 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                         model->members[i].segments = pr.segments;
                         model->members[i].has_segments = 1;
                     }
+                    if (pr.has_sec_meta) {
+                        model->members[i].section_kind = pr.section_kind;
+                        snprintf(model->members[i].section_name,
+                                 sizeof(model->members[i].section_name),
+                                 "%.31s", pr.section_name);
+                        memcpy(model->members[i].section_dims, pr.section_dims,
+                               sizeof(pr.section_dims));
+                    }
                 }
             }
         }
         for (int r = 0; r < num_rele_rules; r++) {
             ReleaseRule rr = rele_rules[r];
             for (int i = 0; i < model->num_joints; i++) {
-                if (model->joints[i].id >= rr.start && model->joints[i].id <= rr.end) {
+                if (entity_in_range(model->joints[i].id, &rr.range)) {
                     char* rel = model->joints[i].releases;
                     size_t cap = sizeof(model->joints[i].releases);
                     for (int c = 0; c < 6; c++) {
@@ -3332,7 +3405,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         for (int r = 0; r < num_mrele_rules; r++) {
             MembReleaseRule mrr = mrele_rules[r];
             for (int i = 0; i < model->num_members; i++) {
-                if (model->members[i].id >= mrr.start && model->members[i].id <= mrr.end) {
+                if (entity_in_range(model->members[i].id, &mrr.range)) {
                     Member* m = &model->members[i];
                     for (int c = 0; c < 6; c++) {
                         if (mrr.start_rel[c]) {
@@ -3349,8 +3422,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
         for (int r = 0; r < num_mload_rules; r++) {
             MloadRule mr = mload_rules[r];
             LoadCase* lc = &model->load_cases[mr.case_idx];
-            if (!mr.has_thru) {
-                mr.ml.mid = mr.start;
+            if (!mr.range.has_thru && !mr.range.is_all) {
+                mr.ml.mid = mr.range.start;
                 if (ensure_capacity((void**)&lc->member_loads, &lc->max_member_loads,
                                     lc->num_member_loads, sizeof(MemberLoad)) != 0) {
                     set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member loads");
@@ -3361,7 +3434,7 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                 int matched = 0;
                 for (int i = 0; i < model->num_members; i++) {
                     int m_id = model->members[i].id;
-                    if (m_id >= mr.start && m_id <= mr.end) {
+                    if (entity_in_range(m_id, &mr.range)) {
                         mr.ml.mid = m_id;
                         if (ensure_capacity((void**)&lc->member_loads, &lc->max_member_loads,
                                             lc->num_member_loads, sizeof(MemberLoad)) != 0) {
@@ -3374,8 +3447,8 @@ static int stress_load_internal(StressModel* model, LineSource* src) {
                     }
                 }
                 if (rc != 0) break;
-                if (!matched && mr.end < INT_MAX) {
-                    mr.ml.mid = mr.start;
+                if (!matched && !mr.range.is_all) {
+                    mr.ml.mid = mr.range.start;
                     if (ensure_capacity((void**)&lc->member_loads, &lc->max_member_loads,
                                         lc->num_member_loads, sizeof(MemberLoad)) != 0) {
                         set_error(model, STRESS_ERR_NOMEM, "Out of memory allocating member loads");
@@ -5862,16 +5935,22 @@ int stress_model_set_member_section_girder(StressModel* model, int index,
         return -1;
     }
     lock_base_units(model);
+    double btb = in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F);
+    double ttb = in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F);
+    double hwb = in_to_base(model, hw, 1, 0, STRESS_DIM_L_OVER_F);
+    double twb = in_to_base(model, tw, 1, 0, STRESS_DIM_L_OVER_F);
+    double bbb = in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F);
+    double tbb = in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F);
     StressSectionProps sp;
-    if (stress_section_girder(in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F),
-                              in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F),
-                              in_to_base(model, hw, 1, 0, STRESS_DIM_L_OVER_F),
-                              in_to_base(model, tw, 1, 0, STRESS_DIM_L_OVER_F),
-                              in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F),
-                              in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F), &sp) != 0) {
+    if (stress_section_girder(btb, ttb, hwb, twb, bbb, tbb, &sp) != 0) {
         set_error(model, STRESS_ERR_GEOMETRY, "Invalid GIRDER section dimensions");
         return -1;
     }
+    Member* m = &model->members[index];
+    m->section_kind = STRESS_SEC_GIRDER;
+    m->section_name[0] = '\0';
+    m->section_dims[0] = btb; m->section_dims[1] = ttb; m->section_dims[2] = hwb;
+    m->section_dims[3] = twb; m->section_dims[4] = bbb; m->section_dims[5] = tbb;
     return apply_section_to_member(model, index, &sp);
 }
 
@@ -5883,16 +5962,22 @@ int stress_model_set_member_section_channel(StressModel* model, int index,
         return -1;
     }
     lock_base_units(model);
+    double btb = in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F);
+    double ttb = in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F);
+    double hwb = in_to_base(model, hw, 1, 0, STRESS_DIM_L_OVER_F);
+    double twb = in_to_base(model, tw, 1, 0, STRESS_DIM_L_OVER_F);
+    double bbb = in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F);
+    double tbb = in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F);
     StressSectionProps sp;
-    if (stress_section_channel(in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F),
-                               in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F),
-                               in_to_base(model, hw, 1, 0, STRESS_DIM_L_OVER_F),
-                               in_to_base(model, tw, 1, 0, STRESS_DIM_L_OVER_F),
-                               in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F),
-                               in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F), &sp) != 0) {
+    if (stress_section_channel(btb, ttb, hwb, twb, bbb, tbb, &sp) != 0) {
         set_error(model, STRESS_ERR_GEOMETRY, "Invalid CHANNEL section dimensions");
         return -1;
     }
+    Member* m = &model->members[index];
+    m->section_kind = STRESS_SEC_CHANNEL;
+    m->section_name[0] = '\0';
+    m->section_dims[0] = btb; m->section_dims[1] = ttb; m->section_dims[2] = hwb;
+    m->section_dims[3] = twb; m->section_dims[4] = bbb; m->section_dims[5] = tbb;
     return apply_section_to_member(model, index, &sp);
 }
 
@@ -5903,13 +5988,19 @@ int stress_model_set_member_section_angle(StressModel* model, int index,
         return -1;
     }
     lock_base_units(model);
+    double lab = in_to_base(model, la, 1, 0, STRESS_DIM_L_OVER_F);
+    double lbb = in_to_base(model, lb, 1, 0, STRESS_DIM_L_OVER_F);
+    double tb  = in_to_base(model, t,  1, 0, STRESS_DIM_L_OVER_F);
     StressSectionProps sp;
-    if (stress_section_angle(in_to_base(model, la, 1, 0, STRESS_DIM_L_OVER_F),
-                             in_to_base(model, lb, 1, 0, STRESS_DIM_L_OVER_F),
-                             in_to_base(model, t, 1, 0, STRESS_DIM_L_OVER_F), &sp) != 0) {
+    if (stress_section_angle(lab, lbb, tb, &sp) != 0) {
         set_error(model, STRESS_ERR_GEOMETRY, "Invalid ANGLE section dimensions");
         return -1;
     }
+    Member* m = &model->members[index];
+    m->section_kind = STRESS_SEC_ANGLE;
+    m->section_name[0] = '\0';
+    memset(m->section_dims, 0, sizeof(m->section_dims));
+    m->section_dims[0] = lab; m->section_dims[1] = lbb; m->section_dims[2] = tb;
     return apply_section_to_member(model, index, &sp);
 }
 
@@ -5921,17 +6012,22 @@ int stress_model_set_member_section_aisc(StressModel* model, int index,
         return -1;
     }
     lock_base_units(model);
+    double btb = in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F);
+    double ttb = in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F);
+    double bbb = in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F);
+    double tbb = in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F);
     StressSectionProps sp;
-    if (stress_section_aisc(designation,
-                            in_to_base(model, bt, 1, 0, STRESS_DIM_L_OVER_F),
-                            in_to_base(model, tt, 1, 0, STRESS_DIM_L_OVER_F),
-                            in_to_base(model, bb, 1, 0, STRESS_DIM_L_OVER_F),
-                            in_to_base(model, tb, 1, 0, STRESS_DIM_L_OVER_F),
-                            model->base_len, &sp) != 0) {
+    if (stress_section_aisc(designation, btb, ttb, bbb, tbb, model->base_len, &sp) != 0) {
         set_error(model, STRESS_ERR_GEOMETRY, "Invalid AISC section '%s'",
                   designation ? designation : "");
         return -1;
     }
+    Member* m = &model->members[index];
+    m->section_kind = STRESS_SEC_AISC;
+    snprintf(m->section_name, sizeof(m->section_name), "%.31s", designation ? designation : "");
+    memset(m->section_dims, 0, sizeof(m->section_dims));
+    m->section_dims[0] = btb; m->section_dims[1] = ttb;
+    m->section_dims[2] = bbb; m->section_dims[3] = tbb;
     return apply_section_to_member(model, index, &sp);
 }
 
@@ -6784,4 +6880,153 @@ int stress_nice_axis_scale(double v_min, double v_max, int num_ticks, StressAxis
         }
     }
     return -1;
+}
+
+/* =========================================================================
+ * Phase 7: Extended Public C API (Title, Tabulate, Section & Case Inspection)
+ * ========================================================================= */
+
+const char* stress_model_get_title(const StressModel* model) {
+    return model ? model->title : NULL;
+}
+
+int stress_model_set_title(StressModel* model, const char* title) {
+    if (!model) return -1;
+    if (title) snprintf(model->title, sizeof(model->title), "%.127s", title);
+    else model->title[0] = '\0';
+    clear_error(model);
+    return 0;
+}
+
+unsigned int stress_model_get_tabulate_mask(const StressModel* model) {
+    return model ? model->tabulate_mask : STRESS_TAB_ALL;
+}
+
+int stress_model_set_tabulate_mask(StressModel* model, unsigned int mask) {
+    if (!model || (mask & ~STRESS_TAB_ALL) != 0) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid tabulate mask");
+        return -1;
+    }
+    model->tabulate_mask = mask;
+    clear_error(model);
+    return 0;
+}
+
+StressSectionKind stress_member_get_section_kind(const Member* member) {
+    return member ? member->section_kind : STRESS_SEC_PRISMATIC;
+}
+
+const char* stress_member_get_section_name(const Member* member) {
+    return member ? member->section_name : NULL;
+}
+
+const double* stress_member_get_section_dims(const Member* member) {
+    return member ? member->section_dims : NULL;
+}
+
+int stress_model_set_load_case_title(StressModel* model, size_t case_idx, const char* title) {
+    if (!model || case_idx >= model->num_load_cases) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Invalid load case index %zu", case_idx);
+        return -1;
+    }
+    if (title) {
+        snprintf(model->load_cases[case_idx].title, sizeof(model->load_cases[case_idx].title),
+                 "%.63s", title);
+    } else {
+        model->load_cases[case_idx].title[0] = '\0';
+    }
+    clear_error(model);
+    return 0;
+}
+
+int stress_model_delete_load_case(StressModel* model, size_t case_idx) {
+    if (!model || model->num_load_cases <= 1 || case_idx >= model->num_load_cases) {
+        set_error(model, STRESS_ERR_INVALID_ARG, "Cannot delete load case %zu", case_idx);
+        return -1;
+    }
+    free_load_case(&model->load_cases[case_idx]);
+    for (size_t i = case_idx; i + 1 < model->num_load_cases; i++) {
+        model->load_cases[i] = model->load_cases[i + 1];
+    }
+    model->num_load_cases--;
+    for (size_t i = 0; i < model->num_load_cases; i++) {
+        LoadCase* lc = &model->load_cases[i];
+        int keep = 0;
+        for (int t = 0; t < lc->num_comb_terms; t++) {
+            size_t ref = lc->comb_terms[t].case_idx;
+            if (ref == case_idx) continue;
+            if (ref > case_idx) lc->comb_terms[t].case_idx = ref - 1;
+            lc->comb_terms[keep++] = lc->comb_terms[t];
+        }
+        lc->num_comb_terms = keep;
+    }
+    if (model->active_case >= model->num_load_cases) {
+        model->active_case = model->num_load_cases - 1;
+    } else if (model->active_case > case_idx) {
+        model->active_case--;
+    }
+    clear_error(model);
+    invalidate_results(model);
+    return 0;
+}
+
+int stress_model_get_case_num_joint_loads(const StressModel* model, size_t case_idx) {
+    if (!model || case_idx >= model->num_load_cases) return 0;
+    return model->load_cases[case_idx].num_joint_loads;
+}
+
+const JointLoad* stress_model_get_case_joint_load(const StressModel* model,
+                                                   size_t case_idx, int index) {
+    if (!model || case_idx >= model->num_load_cases) return NULL;
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (index < 0 || index >= lc->num_joint_loads) return NULL;
+    return &lc->joint_loads[index];
+}
+
+int stress_model_get_case_num_member_loads(const StressModel* model, size_t case_idx) {
+    if (!model || case_idx >= model->num_load_cases) return 0;
+    return model->load_cases[case_idx].num_member_loads;
+}
+
+const MemberLoad* stress_model_get_case_member_load(const StressModel* model,
+                                                     size_t case_idx, int index) {
+    if (!model || case_idx >= model->num_load_cases) return NULL;
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (index < 0 || index >= lc->num_member_loads) return NULL;
+    return &lc->member_loads[index];
+}
+
+int stress_model_get_case_num_joint_displacements(const StressModel* model, size_t case_idx) {
+    if (!model || case_idx >= model->num_load_cases) return 0;
+    return model->load_cases[case_idx].num_joint_disps;
+}
+
+int stress_model_get_case_joint_displacement(const StressModel* model, size_t case_idx, int index,
+                                             int* out_jid, char* out_type, char* out_axis,
+                                             double* out_magnitude) {
+    if (!model || case_idx >= model->num_load_cases) return -1;
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (index < 0 || index >= lc->num_joint_disps) return -1;
+    const JointDisp* jd = &lc->joint_disps[index];
+    if (out_jid) *out_jid = jd->jid;
+    if (out_type) *out_type = jd->type;
+    if (out_axis) *out_axis = jd->axis;
+    if (out_magnitude) *out_magnitude = jd->magnitude;
+    return 0;
+}
+
+int stress_model_get_case_num_combination_terms(const StressModel* model, size_t case_idx) {
+    if (!model || case_idx >= model->num_load_cases) return 0;
+    return model->load_cases[case_idx].num_comb_terms;
+}
+
+int stress_model_get_case_combination_term(const StressModel* model, size_t case_idx, int index,
+                                           size_t* out_src_case_idx, double* out_factor) {
+    if (!model || case_idx >= model->num_load_cases) return -1;
+    const LoadCase* lc = &model->load_cases[case_idx];
+    if (index < 0 || index >= lc->num_comb_terms) return -1;
+    const CombTerm* ct = &lc->comb_terms[index];
+    if (out_src_case_idx) *out_src_case_idx = ct->case_idx;
+    if (out_factor) *out_factor = ct->factor;
+    return 0;
 }

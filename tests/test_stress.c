@@ -2186,6 +2186,286 @@ static void test_plotting_projections_and_nice_axis(void) {
     CHECK(ax.step > 0.0 && ax.axis_min < 5.0 && ax.axis_max > 5.0);
 }
 
+static void test_phase7_public_api_and_dat_grammar(void) {
+    /* Full DOS .DAT grammar: $, *, commas, STRUCTURE, NUMBER OF, METHOD STIFFNESS,
+       4-letter abbreviations, INCI THRU, ALL/ALL BUT, compact MRELE, title COMBINE,
+       TABULATE subset, SOLV / FINI */
+    const char* dat =
+        "STRUCTURE PORTAL FRAME GOLDEN TEST\n"
+        "$ Dollar comment line\n"
+        "* Star comment line\n"
+        "TYPE PLAN FRAM XY\n"
+        "METH STIF\n"
+        "NUMB OF JOINTS 4\n"
+        "NUMBER MEMBERS 3\n"
+        "UNITS INCHES KIPS DEGREES\n"
+        "CONSTANTS E 29000.0, ALL\n"
+        "JOINT COOR\n"
+        "1, 0, 0, SUPPORT\n"
+        "2, 0, 120\n"
+        "3, 180, 120\n"
+        "4, 180, 0, SUPPORT\n"
+        "MEMB INCI\n"
+        "1 THRU 3 1 2 STEP 1\n"
+        "MEMBER PROPERTIES\n"
+        "ALL BUT 2 AISC W14X90\n"
+        "2 GIRDER 10 1 20 0.5 10 1\n"
+        "MEMBER RELEASES\n"
+        "2 END MZ\n"
+        "LOADING DEAD\n"
+        "MEMBER LOADS\n"
+        "2 FORCE Y UNIFORM -0.2\n"
+        "LOADING WIND\n"
+        "JOINT LOADS\n"
+        "2 FORCE X 15.0\n"
+        "COMBINE D+W\n"
+        "DEAD 1.2 WIND 1.6\n"
+        "TABULATE DISPLACEMENTS REACTIONS\n"
+        "SOLV\n"
+        "FINISH\n";
+    StressModel* m = load_from_string(dat);
+    CHECK(m && stress_solve(m) == 0);
+    CHECK(strcmp(stress_model_get_title(m), "PORTAL FRAME GOLDEN TEST") == 0);
+    CHECK(stress_model_get_tabulate_mask(m) == (STRESS_TAB_DISPLACEMENTS | STRESS_TAB_REACTIONS));
+    CHECK(stress_model_get_num_members(m) == 3);
+
+    CHECK(stress_member_get_section_kind(stress_model_get_member(m, 0)) == STRESS_SEC_AISC);
+    CHECK(strcmp(stress_member_get_section_name(stress_model_get_member(m, 0)), "W14X90") == 0);
+    CHECK(stress_member_get_section_kind(stress_model_get_member(m, 1)) == STRESS_SEC_GIRDER);
+    CHECK(approx(stress_member_get_section_dims(stress_model_get_member(m, 1))[2], 20.0, 1e-12));
+
+    /* Per-case introspection & combination term inspection */
+    CHECK(stress_model_get_case_num_member_loads(m, 0) == 1);
+    CHECK(stress_model_get_case_num_joint_loads(m, 1) == 1);
+    CHECK(stress_model_get_case_num_combination_terms(m, 2) == 2);
+    size_t src_idx = 99;
+    double fac = 0.0;
+    CHECK(stress_model_get_case_combination_term(m, 2, 0, &src_idx, &fac) == 0);
+    CHECK(src_idx == 0 && approx(fac, 1.2, 1e-12));
+    CHECK(stress_model_get_case_combination_term(m, 2, 1, &src_idx, &fac) == 0);
+    CHECK(src_idx == 1 && approx(fac, 1.6, 1e-12));
+
+    /* Mutators: title, tabulate mask, case title, delete case shifting combination indices */
+    CHECK(stress_model_set_title(m, "UPDATED") == 0);
+    CHECK(strcmp(stress_model_get_title(m), "UPDATED") == 0);
+    CHECK(stress_model_set_tabulate_mask(m, STRESS_TAB_ALL) == 0);
+    CHECK(stress_model_get_tabulate_mask(m) == STRESS_TAB_ALL);
+    CHECK(stress_model_set_load_case_title(m, 1, "LATERAL") == 0);
+    CHECK(strcmp(stress_model_get_load_case_title(m, 1), "LATERAL") == 0);
+    CHECK(stress_model_delete_load_case(m, 0) == 0);
+    CHECK(stress_model_get_num_load_cases(m) == 2);
+    CHECK(stress_model_get_case_num_combination_terms(m, 1) == 1);
+    CHECK(stress_model_get_case_combination_term(m, 1, 0, &src_idx, &fac) == 0);
+    CHECK(src_idx == 0 && approx(fac, 1.6, 1e-12));
+    CHECK(stress_solve(m) == 0);
+    stress_free(m);
+}
+
+static void check_equilibrium_3d(const StressModel* m, size_t case_idx, double tol) {
+    int nj = stress_model_get_num_joints(m);
+    const double* r6 = stress_model_get_case_reactions_6(m, case_idx);
+    CHECK(r6 != NULL);
+    double sum_f[3] = {0}, sum_m[3] = {0};
+    for (int i = 0; i < nj; i++) {
+        const Joint* j = stress_model_get_joint(m, i);
+        double x = stress_joint_get_x(j), y = stress_joint_get_y(j), z = stress_joint_get_z(j);
+        const double* r = &r6[i * 6];
+        sum_f[0] += r[0]; sum_f[1] += r[1]; sum_f[2] += r[2];
+        sum_m[0] += r[3] + (y * r[2] - z * r[1]);
+        sum_m[1] += r[4] + (z * r[0] - x * r[2]);
+        sum_m[2] += r[5] + (x * r[1] - y * r[0]);
+    }
+    int njl = stress_model_get_case_num_joint_loads(m, case_idx);
+    for (int l = 0; l < njl; l++) {
+        const JointLoad* jl = stress_model_get_case_joint_load(m, case_idx, l);
+        int jid = stress_joint_load_get_jid(jl);
+        for (int i = 0; i < nj; i++) {
+            const Joint* j = stress_model_get_joint(m, i);
+            if (stress_joint_get_id(j) != jid) continue;
+            double x = stress_joint_get_x(j), y = stress_joint_get_y(j), z = stress_joint_get_z(j);
+            char tp = stress_joint_load_get_type(jl), ax = stress_joint_load_get_axis(jl);
+            double mag = stress_joint_load_get_magnitude(jl);
+            if (tp == 'F') {
+                if (ax == 'X') { sum_f[0] += mag; sum_m[1] += z * mag; sum_m[2] -= y * mag; }
+                if (ax == 'Y') { sum_f[1] += mag; sum_m[0] -= z * mag; sum_m[2] += x * mag; }
+                if (ax == 'Z') { sum_f[2] += mag; sum_m[0] += y * mag; sum_m[1] -= x * mag; }
+            } else {
+                if (ax == 'X') sum_m[0] += mag;
+                if (ax == 'Y') sum_m[1] += mag;
+                if (ax == 'Z') sum_m[2] += mag;
+            }
+        }
+    }
+    CHECK(fabs(sum_f[0]) <= tol && fabs(sum_f[1]) <= tol && fabs(sum_f[2]) <= tol);
+    CHECK(fabs(sum_m[0]) <= tol && fabs(sum_m[1]) <= tol && fabs(sum_m[2]) <= tol);
+}
+
+static void test_dos_golden_reference_suite(void) {
+    /* Golden 1: PLANE TRUSS in XZ plane (2-bar symmetric truss, thermal + load + COMBINE) */
+    {
+        const char* dat =
+            "TYPE PLANE TRUSS XZ\n"
+            "CONSTANTS E 29000.0 CTE 6.5e-6\n"
+            "JOINT COOR\n"
+            "1 0 0 SUPPORT\n"
+            "2 60 80\n"
+            "3 120 0 SUPPORT\n"
+            "MEMB INCI\n"
+            "1 1 2\n"
+            "2 2 3\n"
+            "MEMBER PROPERTIES\n"
+            "1 THRU 2 AX 4.0\n"
+            "LOADING P_VERT\n"
+            "JOINT LOADS\n"
+            "2 FORCE Z -100.0\n"
+            "LOADING THERMAL\n"
+            "MEMBER LOADS\n"
+            "1 THRU 2 TEMPERATURE 50.0\n"
+            "COMBINE COMBO\n"
+            "1 1.0 2 1.0\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        const double* mf0 = stress_model_get_case_member_forces_12(m, 0);
+        const double* r0 = stress_model_get_case_reactions_6(m, 0);
+        const double* d1 = stress_model_get_case_displacements_6(m, 1);
+        /* Bar slope = (60, 80), L = 100 -> sin(theta) = 0.8 -> F_bar = -100 / (2 * 0.8) = -62.5 (comp) */
+        CHECK(approx(mf0[0], 62.5, 1e-8) && approx(mf0[6], -62.5, 1e-8));
+        CHECK(approx(r0[2], 50.0, 1e-8) && approx(r0[12 + 2], 50.0, 1e-8));
+        /* Uniform free thermal expansion of symmetric truss: uZ = alpha * dT * L / sin(theta) */
+        CHECK(approx(d1[6 + 2], 6.5e-6 * 50.0 * 100.0 / 0.8, 1e-10));
+        check_equilibrium_3d(m, 0, 1e-8);
+        stress_free(m);
+    }
+
+    /* Golden 2: PLANE FRAME XY with hinge release, AISC + GIRDER, settlement, SEGMENTS, GLOBAL load */
+    {
+        const char* dat =
+            "TYPE PLANE FRAME XY\n"
+            "UNITS INCHES KIPS\n"
+            "CONSTANTS E 29000.0 DENSITY 0.000284\n"
+            "JOINT COOR\n"
+            "1 0 0 SUPPORT\n"
+            "2 0 120\n"
+            "3 180 120 SUPPORT\n"
+            "MEMB INCI\n"
+            "1 1 2\n"
+            "2 2 3\n"
+            "MEMBER PROPERTIES\n"
+            "1 AISC W14X90\n"
+            "2 GIRDER 10 1 18 0.5 10 1\n"
+            "MEMBER RELEASES\n"
+            "2 START MOMENT Z\n"
+            "SEGMENTS 4\n"
+            "LOADING GRAV\n"
+            "MEMBER LOADS\n"
+            "1 THRU 2 SELFWEIGHT Y 1.0\n"
+            "2 GLOBAL Y UNIFORM -0.2\n"
+            "LOADING SETTLE\n"
+            "JOINT DISPLACEMENTS\n"
+            "3 FORCE Y -0.5\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        const double* mf0 = stress_model_get_case_member_forces_12(m, 0);
+        CHECK(approx(mf0[12 + 5], 0.0, 1e-9)); /* Hinge Mz at start of member 2 == 0 */
+        CHECK(stress_model_get_num_member_segment_stations(m, 0, 1) == 5);
+        stress_free(m);
+    }
+
+    /* Golden 3: PLANE GRID YZ with CHANNEL section, elastic spring, SEGMENTS */
+    {
+        const char* dat =
+            "TYPE PLANE GRID YZ\n"
+            "CONSTANTS E 2e7 POISSON 0.25\n"
+            "JOINT COOR\n"
+            "1 0 -3 0 SUPPORT\n"
+            "2 0 0 0 SUPPORT\n"
+            "3 0 3 0 SUPPORT\n"
+            "MEMB INCI\n"
+            "1 1 2\n"
+            "2 2 3\n"
+            "MEMBER PROPERTIES\n"
+            "1 THRU 2 CHANNEL 0.2 0.02 0.3 0.015 0.2 0.02\n"
+            "JOINT RELEASES\n"
+            "2 FORCE X 1000.0 MOMENT Y MOMENT Z\n"
+            "SEGMENTS 2\n"
+            "JOINT LOADS\n"
+            "2 FORCE X -50.0\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        const double* d6 = stress_model_get_displacements_6(m);
+        const double* r6 = stress_model_get_reactions_6(m);
+        CHECK(approx(r6[6 + 0], -1000.0 * d6[6 + 0], 1e-9));
+        check_equilibrium_3d(m, 0, 1e-8);
+        stress_free(m);
+    }
+
+    /* Golden 4: SPACE TRUSS 3D with SYMMETRY, ANGLE section, METERS MTONS, shrinkage + load */
+    {
+        const char* dat =
+            "TYPE SPACE TRUSS\n"
+            "UNITS METERS MTONS\n"
+            "CONSTANTS E 2.1e7\n"
+            "SYMMETRY X 0\n"
+            "JOINT COOR\n"
+            "1 -2 0 -2 SUPPORT\n"
+            "2 SYMMETRY 1 SUPPORT\n"
+            "3 -2 0 2 SUPPORT\n"
+            "4 SYMMETRY 3 SUPPORT\n"
+            "5 0 4 0\n"
+            "MEMB INCI\n"
+            "1 1 5\n2 2 5\n3 3 5\n4 4 5\n"
+            "MEMBER PROPERTIES\n"
+            "1 THRU 4 ANGLE 0.15 0.15 0.015\n"
+            "LOADING LOAD3D\n"
+            "JOINT LOADS\n"
+            "5 FORCE Y -40.0\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        const double* r0 = stress_model_get_reactions_6(m);
+        /* Symmetry: each of 4 legs carries Ry = +10.0 mtons */
+        CHECK(approx(r0[1], 10.0, 1e-9) && approx(r0[6 + 1], 10.0, 1e-9));
+        CHECK(approx(r0[12 + 1], 10.0, 1e-9) && approx(r0[18 + 1], 10.0, 1e-9));
+        check_equilibrium_3d(m, 0, 1e-8);
+        stress_free(m);
+    }
+
+    /* Golden 5: SPACE FRAME 3D with BETA in GRADS, release, SEGMENTS, 3D projection */
+    {
+        const char* dat =
+            "TYPE SPACE FRAME\n"
+            "UNITS METERS KIPS GRADS\n"
+            "CONSTANTS E 2.0e7 POISSON 0.25\n"
+            "JOINT COOR\n"
+            "1 0 0 0 SUPPORT\n"
+            "2 0 4 0\n"
+            "3 5 4 0\n"
+            "4 5 0 3 SUPPORT\n"
+            "MEMB INCI\n"
+            "1 1 2 BETA 50\n"
+            "2 2 3\n"
+            "3 3 4\n"
+            "MEMBER PROPERTIES\n"
+            "1 THRU 3 AX 0.1 IX 1e-3 IY 2e-3 IZ 1.5e-3\n"
+            "MEMBER RELEASES\n"
+            "2 END MZ\n"
+            "SEGMENTS 3\n"
+            "JOINT LOADS\n"
+            "2 FORCE X 12.0 FORCE Z -8.0 MOMENT Y 6.0\n"
+            "SOLVE\n";
+        StressModel* m = load_from_string(dat);
+        CHECK(m && stress_solve(m) == 0);
+        check_equilibrium_3d(m, 0, 1e-8);
+        double uv[8];
+        CHECK(stress_model_project_joints(m, 0, 1.0, STRESS_VIEW_OBLIQUE_3D, uv) == 0);
+        for (int k = 0; k < 8; k++) CHECK(isfinite(uv[k]));
+        stress_free(m);
+    }
+}
+
 int main(void) {
     test_cantilever_point_load();
     test_l_grid_bending_torsion_and_moments();
@@ -2215,6 +2495,8 @@ int main(void) {
     test_aisc_shapes_and_cover_plates();
     test_intermediate_member_segments();
     test_plotting_projections_and_nice_axis();
+    test_phase7_public_api_and_dat_grammar();
+    test_dos_golden_reference_suite();
     test_api_diagnostics_and_buffer_loading();
     test_dat_parser_robustness();
     test_getters_and_dynamic_growth();

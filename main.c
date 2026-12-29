@@ -54,6 +54,7 @@ static void print_case_segment_forces(const StressModel* model, size_t case_idx,
 static void stress_print_results(const StressModel* model) {
     int num_joints = stress_model_get_num_joints(model);
     int num_members = stress_model_get_num_members(model);
+    unsigned int tab = stress_model_get_tabulate_mask(model);
 
     size_t num_cases = stress_model_get_num_load_cases(model);
     if (num_cases == 1 && is_legacy_plane_grid_xy(model)) {
@@ -61,27 +62,31 @@ static void stress_print_results(const StressModel* model) {
         const double* reactions = stress_model_get_reactions(model);
         const double* member_forces = stress_model_get_member_forces(model);
 
-        printf("\nJOINT DISPLACEMENTS (Z, RotX, RotY):\n");
-        printf("%-8s %12s %12s %12s\n", "Joint", "Z-Disp", "Rot-X", "Rot-Y");
-        for (int i = 0; i < num_joints; i++) {
-            const Joint* j = stress_model_get_joint(model, i);
-            printf("%-8d %12.6f %12.6f %12.6f\n", stress_joint_get_id(j),
-                   stress_snap_zero(displacements[i*3], 6),
-                   stress_snap_zero(displacements[i*3+1], 6),
-                   stress_snap_zero(displacements[i*3+2], 6));
-        }
-        printf("\nSUPPORT REACTIONS:\n");
-        printf("%-8s %12s %12s %12s\n", "Joint", "F-Z", "M-X", "M-Y");
-        for (int i = 0; i < num_joints; i++) {
-            const Joint* j = stress_model_get_joint(model, i);
-            if (joint_has_reaction_row(j)) {
-                printf("%-8d %12.2f %12.2f %12.2f\n", stress_joint_get_id(j),
-                       stress_snap_zero(reactions[i*3], 2),
-                       stress_snap_zero(reactions[i*3+1], 2),
-                       stress_snap_zero(reactions[i*3+2], 2));
+        if (tab & STRESS_TAB_DISPLACEMENTS) {
+            printf("\nJOINT DISPLACEMENTS (Z, RotX, RotY):\n");
+            printf("%-8s %12s %12s %12s\n", "Joint", "Z-Disp", "Rot-X", "Rot-Y");
+            for (int i = 0; i < num_joints; i++) {
+                const Joint* j = stress_model_get_joint(model, i);
+                printf("%-8d %12.6f %12.6f %12.6f\n", stress_joint_get_id(j),
+                       stress_snap_zero(displacements[i*3], 6),
+                       stress_snap_zero(displacements[i*3+1], 6),
+                       stress_snap_zero(displacements[i*3+2], 6));
             }
         }
-        if (member_forces && num_members > 0) {
+        if (tab & STRESS_TAB_REACTIONS) {
+            printf("\nSUPPORT REACTIONS:\n");
+            printf("%-8s %12s %12s %12s\n", "Joint", "F-Z", "M-X", "M-Y");
+            for (int i = 0; i < num_joints; i++) {
+                const Joint* j = stress_model_get_joint(model, i);
+                if (joint_has_reaction_row(j)) {
+                    printf("%-8d %12.2f %12.2f %12.2f\n", stress_joint_get_id(j),
+                           stress_snap_zero(reactions[i*3], 2),
+                           stress_snap_zero(reactions[i*3+1], 2),
+                           stress_snap_zero(reactions[i*3+2], 2));
+                }
+            }
+        }
+        if ((tab & STRESS_TAB_FORCES) && member_forces && num_members > 0) {
             printf("\nMEMBER END FORCES (Local: F-Z, M-X, M-Y):\n");
             printf("%-8s %-8s %12s %12s %12s\n", "Member", "Joint", "F-Z", "M-X", "M-Y");
             for (int i = 0; i < num_members; i++) {
@@ -99,7 +104,7 @@ static void stress_print_results(const StressModel* model) {
                        stress_snap_zero(mf[5], 2));
             }
         }
-        print_case_segment_forces(model, 0, num_members);
+        if (tab & STRESS_TAB_FORCES) print_case_segment_forces(model, 0, num_members);
         return;
     }
 
@@ -115,29 +120,33 @@ static void stress_print_results(const StressModel* model) {
         const double* r6 = stress_model_get_case_reactions_6(model, c);
         const double* mf12 = stress_model_get_case_member_forces_12(model, c);
 
-        printf("\nJOINT DISPLACEMENTS (X, Y, Z, RotX, RotY, RotZ):\n");
-        printf("%-8s %12s %12s %12s %12s %12s %12s\n",
-               "Joint", "X-Disp", "Y-Disp", "Z-Disp", "Rot-X", "Rot-Y", "Rot-Z");
-        for (int i = 0; i < num_joints; i++) {
-            const Joint* j = stress_model_get_joint(model, i);
-            const double* d = &d6[i * 6];
-            printf("%-8d %12.6f %12.6f %12.6f %12.6f %12.6f %12.6f\n", stress_joint_get_id(j),
-                   stress_snap_zero(d[0], 6), stress_snap_zero(d[1], 6), stress_snap_zero(d[2], 6),
-                   stress_snap_zero(d[3], 6), stress_snap_zero(d[4], 6), stress_snap_zero(d[5], 6));
-        }
-        printf("\nSUPPORT REACTIONS:\n");
-        printf("%-8s %12s %12s %12s %12s %12s %12s\n",
-               "Joint", "F-X", "F-Y", "F-Z", "M-X", "M-Y", "M-Z");
-        for (int i = 0; i < num_joints; i++) {
-            const Joint* j = stress_model_get_joint(model, i);
-            if (joint_has_reaction_row(j)) {
-                const double* r = &r6[i * 6];
-                printf("%-8d %12.2f %12.2f %12.2f %12.2f %12.2f %12.2f\n", stress_joint_get_id(j),
-                       stress_snap_zero(r[0], 2), stress_snap_zero(r[1], 2), stress_snap_zero(r[2], 2),
-                       stress_snap_zero(r[3], 2), stress_snap_zero(r[4], 2), stress_snap_zero(r[5], 2));
+        if (tab & STRESS_TAB_DISPLACEMENTS) {
+            printf("\nJOINT DISPLACEMENTS (X, Y, Z, RotX, RotY, RotZ):\n");
+            printf("%-8s %12s %12s %12s %12s %12s %12s\n",
+                   "Joint", "X-Disp", "Y-Disp", "Z-Disp", "Rot-X", "Rot-Y", "Rot-Z");
+            for (int i = 0; i < num_joints; i++) {
+                const Joint* j = stress_model_get_joint(model, i);
+                const double* d = &d6[i * 6];
+                printf("%-8d %12.6f %12.6f %12.6f %12.6f %12.6f %12.6f\n", stress_joint_get_id(j),
+                       stress_snap_zero(d[0], 6), stress_snap_zero(d[1], 6), stress_snap_zero(d[2], 6),
+                       stress_snap_zero(d[3], 6), stress_snap_zero(d[4], 6), stress_snap_zero(d[5], 6));
             }
         }
-        if (mf12 && num_members > 0) {
+        if (tab & STRESS_TAB_REACTIONS) {
+            printf("\nSUPPORT REACTIONS:\n");
+            printf("%-8s %12s %12s %12s %12s %12s %12s\n",
+                   "Joint", "F-X", "F-Y", "F-Z", "M-X", "M-Y", "M-Z");
+            for (int i = 0; i < num_joints; i++) {
+                const Joint* j = stress_model_get_joint(model, i);
+                if (joint_has_reaction_row(j)) {
+                    const double* r = &r6[i * 6];
+                    printf("%-8d %12.2f %12.2f %12.2f %12.2f %12.2f %12.2f\n", stress_joint_get_id(j),
+                           stress_snap_zero(r[0], 2), stress_snap_zero(r[1], 2), stress_snap_zero(r[2], 2),
+                           stress_snap_zero(r[3], 2), stress_snap_zero(r[4], 2), stress_snap_zero(r[5], 2));
+                }
+            }
+        }
+        if ((tab & STRESS_TAB_FORCES) && mf12 && num_members > 0) {
             printf("\nMEMBER END FORCES (Local: F-X, F-Y, F-Z, M-X, M-Y, M-Z):\n");
             printf("%-8s %-8s %12s %12s %12s %12s %12s %12s\n",
                    "Member", "Joint", "F-X", "F-Y", "F-Z", "M-X", "M-Y", "M-Z");
@@ -154,7 +163,7 @@ static void stress_print_results(const StressModel* model) {
                        stress_snap_zero(mf[9], 2), stress_snap_zero(mf[10], 2), stress_snap_zero(mf[11], 2));
             }
         }
-        print_case_segment_forces(model, c, num_members);
+        if (tab & STRESS_TAB_FORCES) print_case_segment_forces(model, c, num_members);
     }
 }
 

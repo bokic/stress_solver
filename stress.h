@@ -80,6 +80,21 @@ typedef struct StressSectionProps {
     double x_bar;
 } StressSectionProps;
 
+enum {
+    STRESS_TAB_DISPLACEMENTS = 1u << 0,
+    STRESS_TAB_REACTIONS     = 1u << 1,
+    STRESS_TAB_FORCES        = 1u << 2,
+    STRESS_TAB_ALL           = (1u << 0) | (1u << 1) | (1u << 2)
+};
+
+typedef enum StressSectionKind {
+    STRESS_SEC_PRISMATIC = 0,
+    STRESS_SEC_GIRDER    = 1,
+    STRESS_SEC_CHANNEL   = 2,
+    STRESS_SEC_ANGLE     = 3,
+    STRESS_SEC_AISC      = 4
+} StressSectionKind;
+
 typedef struct Joint Joint;
 typedef struct Member Member;
 typedef struct JointLoad JointLoad;
@@ -381,6 +396,41 @@ STRESS_API int stress_compute_member_label(
     double u1, double v1, double u2, double v2, StressMemberLabelPlacement* out);
 STRESS_API int stress_nice_axis_scale(
     double v_min, double v_max, int num_ticks, StressAxisScale* out);
+
+/* Model title & TABULATE/PRINT mask */
+STRESS_API const char* stress_model_get_title(const StressModel* model);
+STRESS_API int stress_model_set_title(StressModel* model, const char* title);
+STRESS_API unsigned int stress_model_get_tabulate_mask(const StressModel* model);
+STRESS_API int stress_model_set_tabulate_mask(StressModel* model, unsigned int mask);
+
+/* Member section definition introspection */
+STRESS_API StressSectionKind stress_member_get_section_kind(const Member* member);
+STRESS_API const char* stress_member_get_section_name(const Member* member);
+STRESS_API const double* stress_member_get_section_dims(const Member* member);
+
+/* Extended per-case load, prescribed displacement & combination management */
+STRESS_API int stress_model_set_load_case_title(
+    StressModel* model, size_t case_idx, const char* title);
+STRESS_API int stress_model_delete_load_case(StressModel* model, size_t case_idx);
+
+STRESS_API int stress_model_get_case_num_joint_loads(
+    const StressModel* model, size_t case_idx);
+STRESS_API const JointLoad* stress_model_get_case_joint_load(
+    const StressModel* model, size_t case_idx, int index);
+STRESS_API int stress_model_get_case_num_member_loads(
+    const StressModel* model, size_t case_idx);
+STRESS_API const MemberLoad* stress_model_get_case_member_load(
+    const StressModel* model, size_t case_idx, int index);
+STRESS_API int stress_model_get_case_num_joint_displacements(
+    const StressModel* model, size_t case_idx);
+STRESS_API int stress_model_get_case_joint_displacement(
+    const StressModel* model, size_t case_idx, int index,
+    int* out_jid, char* out_type, char* out_axis, double* out_magnitude);
+STRESS_API int stress_model_get_case_num_combination_terms(
+    const StressModel* model, size_t case_idx);
+STRESS_API int stress_model_get_case_combination_term(
+    const StressModel* model, size_t case_idx, int index,
+    size_t* out_src_case_idx, double* out_factor);
 
 #ifdef __cplusplus
 }

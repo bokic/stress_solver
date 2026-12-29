@@ -132,6 +132,8 @@ static void touch_all_getters(const StressModel* m) {
     (void)stress_model_get_G(m);
     (void)stress_model_get_type(m);
     (void)stress_model_get_plane(m);
+    (void)stress_model_get_title(m);
+    (void)stress_model_get_tabulate_mask(m);
     (void)stress_model_get_input_length_unit(m);
     (void)stress_model_get_input_force_unit(m);
     (void)stress_model_get_input_angle_unit(m);
@@ -140,7 +142,27 @@ static void touch_all_getters(const StressModel* m) {
     (void)stress_model_get_output_angle_unit(m);
     (void)stress_model_get_segments(m);
     for (int i = 0; i < stress_model_get_num_members(m); i++) {
-        (void)stress_member_get_segments(stress_model_get_member(m, i));
+        const Member* mem = stress_model_get_member(m, i);
+        (void)stress_member_get_segments(mem);
+        (void)stress_member_get_section_kind(mem);
+        (void)stress_member_get_section_name(mem);
+        (void)stress_member_get_section_dims(mem);
+    }
+    for (size_t c = 0; c < stress_model_get_num_load_cases(m); c++) {
+        int njl_c = stress_model_get_case_num_joint_loads(m, c);
+        for (int i = 0; i < njl_c; i++) (void)stress_model_get_case_joint_load(m, c, i);
+        int nml_c = stress_model_get_case_num_member_loads(m, c);
+        for (int i = 0; i < nml_c; i++) (void)stress_model_get_case_member_load(m, c, i);
+        int njd_c = stress_model_get_case_num_joint_displacements(m, c);
+        for (int i = 0; i < njd_c; i++) {
+            int jid; char tp, ax; double mag;
+            (void)stress_model_get_case_joint_displacement(m, c, i, &jid, &tp, &ax, &mag);
+        }
+        int nct_c = stress_model_get_case_num_combination_terms(m, c);
+        for (int i = 0; i < nct_c; i++) {
+            size_t sc; double fc;
+            (void)stress_model_get_case_combination_term(m, c, i, &sc, &fc);
+        }
     }
     StressAxisScale ax_dbg;
     (void)stress_nice_axis_scale(-1.0, 1.0, 4, &ax_dbg);
@@ -255,7 +277,7 @@ static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
     int ops = 0;
     while (br.pos < br.size && ops < 64) {
         ops++;
-        uint8_t op = next_u8(&br) % 24;
+        uint8_t op = next_u8(&br) % 34;
         int rc = 0;
         switch (op) {
             case 0:
@@ -430,6 +452,53 @@ static void fuzz_mutator_state_machine(const uint8_t* data, size_t size) {
                 check_mutator_post(m, rc);
                 break;
             }
+            case 23: {
+                rc = stress_model_add_load_case(m, "LC");
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 24: {
+                size_t ci = (size_t)next_i8_range(&br, 4);
+                rc = stress_model_delete_load_case(m, ci);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 25: {
+                rc = stress_model_add_joint_displacement(m, next_i8_range(&br, 12), 'F',
+                                                         axis_table[next_i8_range(&br, 8)],
+                                                         next_scaled_double(&br, 0.01));
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 26: {
+                rc = stress_model_set_segments(m, next_i8_range(&br, 6));
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 27: {
+                rc = stress_model_set_units(m, (StressLengthUnit)next_i8_range(&br, 4),
+                                            (StressForceUnit)next_i8_range(&br, 5),
+                                            (StressAngleUnit)next_i8_range(&br, 2));
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 28: {
+                int idx = (int)next_u8(&br) % 16 - 1;
+                rc = stress_model_set_member_section_aisc(m, idx, "W14X90", 0.0, 0.0, 0.0, 0.0);
+                check_mutator_post(m, rc);
+                break;
+            }
+            case 29: {
+                rc = stress_model_set_title(m, "FUZZ");
+                FUZZ_ASSERT(rc == 0 && stress_model_get_last_error(m) == STRESS_OK);
+                break;
+            }
+            case 30: {
+                rc = stress_model_set_tabulate_mask(m, (unsigned int)next_i8_range(&br, 10));
+                FUZZ_ASSERT(rc == 0 ? stress_model_get_last_error(m) == STRESS_OK
+                                    : stress_model_get_last_error(m) != STRESS_OK);
+                break;
+            }
             default: {
                 if (stress_model_get_num_joints(m) <= 64 &&
                     stress_model_get_num_members(m) <= 128) {
@@ -589,6 +658,10 @@ int main(int argc, char** argv) {
         "MEMBER PROPERTIES\n1 AX 0.1 IZ 1e-3\nSEGMENTS 4\n"
         "LOADING L1\nMEMBER LOADS\n1 FORCE Y UNIFORM -10\n1 FORCE Y CONCENTRATED -5 3.5\n"
         "LOADING COMBINATION C1\n1 1.5\nSOLVE\n",
+        "STRUCTURE FUZZ DOS\n$ comment\nTYPE PLAN FRAM XY\nMETH STIF\nNUMB OF JOINTS 2\n"
+        "UNITS INCHES KIPS\nCONSTANTS E 29000 ALL\nJOINT COOR\n1 0 0 SUPPORT\n2 100 0\n"
+        "MEMB INCI\n1 1 2\nMEMBER PROPERTIES\nALL AISC W14X90\nMEMBER RELEASES\nALL END MZ\n"
+        "TABULATE DISPLACEMENTS REACTIONS FORCES\nJOINT LOADS\nALL BUT 1 FORCE Y -5\nSOLV\n",
         "TYPE PLANE GRID\nCONSTANTS\nE 2.0e7 1 THRU 1\nE 1.0e7 ALL BUT 1\n"
         "JOINT COOR\n1 4 0 SUPPORT\n2 0 0\n3 -4 0\nMEMB INCI\n1 1 2\n2 2 3\n"
         "MEMBER PROPERTIES\n1 THRU 2 AZ 1.0 IY 1e-3 IX 1e-3\n"
