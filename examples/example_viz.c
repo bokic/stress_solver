@@ -1,6 +1,9 @@
 /*
- * Shared pure-C11 structural visualization & Animated PNG (APNG) encoder
- * for the STRESS Solver examples.
+ * Shared pure-C11 3-panel structural visualization & Animated PNG (APNG) encoder
+ * for the STRESS Solver examples:
+ *   - Top Panel:         Dislocations, force heatmap, load & reaction arrows
+ *   - Bottom-Left Panel: T (Transverse Shear Force) diagram (or N Axial on trusses)
+ *   - Bottom-Right Panel: M (Bending Moment) diagram
  */
 
 #include "example_viz.h"
@@ -11,8 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VIZ_W 800
-#define VIZ_H 520
+#define VIZ_W 1100
+#define VIZ_H 760
 #define VIZ_FRAMES 24
 #define VIZ_STATIONS 16
 #define VIZ_MAX_STATIONS 64
@@ -56,6 +59,7 @@ static void glyph_5x7(char ch, uint8_t rows[7]) {
         {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
         {'!', {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04}},
         {'%', {0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13}},
+        {'&', {0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D}},
         {'(', {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02}},
         {')', {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08}},
         {'*', {0x00, 0x15, 0x0E, 0x1F, 0x0E, 0x15, 0x00}},
@@ -76,6 +80,7 @@ static void glyph_5x7(char ch, uint8_t rows[7]) {
         {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}},
         {':', {0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00}},
         {'=', {0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00}},
+        {'|', {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
         {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
         {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
         {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
@@ -143,12 +148,55 @@ static void glyph_5x7(char ch, uint8_t rows[7]) {
 }
 
 /* =========================================================================
- * Software 2D Rasterizer
+ * Software 2D Rasterizer with Panel Clipping
  * ========================================================================= */
 
 typedef struct {
     uint8_t r, g, b;
 } Color;
+
+typedef struct {
+    int x0, y0, x1, y1;
+    double mid_u, mid_v, scr_cx, scr_cy, px_scale;
+} VizViewport;
+
+static VizViewport make_viewport(int x0, int y0, int w, int h,
+                                 double min_u, double max_u,
+                                 double min_v, double max_v,
+                                 double pad_frac, int top_header_px) {
+    VizViewport vp;
+    vp.x0 = x0;
+    vp.y0 = y0;
+    vp.x1 = x0 + w;
+    vp.y1 = y0 + h;
+
+    double span_u = max_u - min_u;
+    double span_v = max_v - min_v;
+    double span = (span_u > span_v) ? span_u : span_v;
+    if (span < 1e-6) span = 1.0;
+
+    double pad_u = pad_frac * span;
+    double pad_v = pad_frac * span;
+    double wu = (max_u - min_u) + 2.0 * pad_u;
+    double wv = (max_v - min_v) + 2.0 * pad_v;
+    int inner_h = h - top_header_px;
+    if (inner_h < 20) inner_h = h;
+
+    double sx = (double)w / wu;
+    double sy = (double)inner_h / wv;
+    vp.px_scale = (sx < sy) ? sx : sy;
+    vp.mid_u = 0.5 * (min_u + max_u);
+    vp.mid_v = 0.5 * (min_v + max_v);
+    vp.scr_cx = x0 + 0.5 * w;
+    vp.scr_cy = y0 + top_header_px + 0.5 * inner_h;
+    return vp;
+}
+
+static void world_to_screen(const VizViewport* vp, double u, double v,
+                            double* sx, double* sy) {
+    *sx = vp->scr_cx + (u - vp->mid_u) * vp->px_scale;
+    *sy = vp->scr_cy - (v - vp->mid_v) * vp->px_scale;
+}
 
 static Color lerp_color(Color a, Color b, double t) {
     if (t <= 0.0) return a;
@@ -176,8 +224,11 @@ static Color force_heatmap(double t) {
     return lerp_color(stops[idx], stops[idx + 1], s - (double)idx);
 }
 
-static void blend_px(uint8_t* fb, int x, int y, Color c, double alpha) {
-    if (x < 0 || x >= VIZ_W || y < 0 || y >= VIZ_H || alpha <= 0.0) return;
+static void blend_px_clip(uint8_t* fb, int x, int y,
+                          int cx0, int cy0, int cx1, int cy1,
+                          Color c, double alpha) {
+    if (x < cx0 || x >= cx1 || y < cy0 || y >= cy1 || alpha <= 0.0) return;
+    if (x < 0 || x >= VIZ_W || y < 0 || y >= VIZ_H) return;
     if (alpha > 1.0) alpha = 1.0;
     size_t idx = ((size_t)y * VIZ_W + (size_t)x) * 3;
     double inv = 1.0 - alpha;
@@ -203,6 +254,13 @@ static void fill_rect(uint8_t* fb, int x0, int y0, int w, int h, Color c) {
     }
 }
 
+static void stroke_rect(uint8_t* fb, int x0, int y0, int w, int h, Color c) {
+    fill_rect(fb, x0, y0, w, 1, c);
+    fill_rect(fb, x0, y0 + h - 1, w, 1, c);
+    fill_rect(fb, x0, y0, 1, h, c);
+    fill_rect(fb, x0 + w - 1, y0, 1, h, c);
+}
+
 static void draw_text(uint8_t* fb, int x, int y, int scale, Color c, const char* s) {
     if (!s || scale < 1) return;
     int cx = x;
@@ -220,18 +278,21 @@ static void draw_text(uint8_t* fb, int x, int y, int scale, Color c, const char*
     }
 }
 
-static void draw_capsule(uint8_t* fb, double x0, double y0, double x1, double y1,
-                         double radius, Color c, double alpha) {
+static void draw_capsule_clip(uint8_t* fb, const VizViewport* vp,
+                              double x0, double y0, double x1, double y1,
+                              double radius, Color c, double alpha) {
+    int cx0 = vp ? vp->x0 : 0, cy0 = vp ? vp->y0 : 0;
+    int cx1 = vp ? vp->x1 : VIZ_W, cy1 = vp ? vp->y1 : VIZ_H;
     double dx = x1 - x0, dy = y1 - y0;
     double len2 = dx * dx + dy * dy;
     int minx = (int)floor((x0 < x1 ? x0 : x1) - radius - 1.5);
     int maxx = (int)ceil((x0 > x1 ? x0 : x1) + radius + 1.5);
     int miny = (int)floor((y0 < y1 ? y0 : y1) - radius - 1.5);
     int maxy = (int)ceil((y0 > y1 ? y0 : y1) + radius + 1.5);
-    if (minx < 0) minx = 0;
-    if (miny < 0) miny = 0;
-    if (maxx >= VIZ_W) maxx = VIZ_W - 1;
-    if (maxy >= VIZ_H) maxy = VIZ_H - 1;
+    if (minx < cx0) minx = cx0;
+    if (miny < cy0) miny = cy0;
+    if (maxx >= cx1) maxx = cx1 - 1;
+    if (maxy >= cy1) maxy = cy1 - 1;
 
     for (int py = miny; py <= maxy; py++) {
         for (int px = minx; px <= maxx; px++) {
@@ -244,14 +305,57 @@ static void draw_capsule(uint8_t* fb, double x0, double y0, double x1, double y1
             double cov = radius + 0.6 - d;
             if (cov > 0.0) {
                 if (cov > 1.0) cov = 1.0;
-                blend_px(fb, px, py, c, alpha * cov);
+                blend_px_clip(fb, px, py, cx0, cy0, cx1, cy1, c, alpha * cov);
             }
         }
     }
 }
 
-static void draw_dashed_line(uint8_t* fb, double x0, double y0, double x1, double y1,
-                             Color c, double alpha) {
+static void fill_tri_clip(uint8_t* fb, const VizViewport* vp,
+                          double x0, double y0, double x1, double y1,
+                          double x2, double y2, Color c, double alpha) {
+    double area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (fabs(area) < 1e-6) return;
+    if (area < 0.0) {
+        double tx = x1, ty = y1;
+        x1 = x2; y1 = y2;
+        x2 = tx; y2 = ty;
+        area = -area;
+    }
+    int minx = (int)floor(fmin(x0, fmin(x1, x2)));
+    int maxx = (int)ceil(fmax(x0, fmax(x1, x2)));
+    int miny = (int)floor(fmin(y0, fmin(y1, y2)));
+    int maxy = (int)ceil(fmax(y0, fmax(y1, y2)));
+    if (minx < vp->x0) minx = vp->x0;
+    if (miny < vp->y0) miny = vp->y0;
+    if (maxx >= vp->x1) maxx = vp->x1 - 1;
+    if (maxy >= vp->y1) maxy = vp->y1 - 1;
+
+    for (int py = miny; py <= maxy; py++) {
+        double cy = (double)py + 0.5;
+        for (int px = minx; px <= maxx; px++) {
+            double cx = (double)px + 0.5;
+            double w0 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0);
+            double w1 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1);
+            double w2 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2);
+            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
+                blend_px_clip(fb, px, py, vp->x0, vp->y0, vp->x1, vp->y1, c, alpha);
+            }
+        }
+    }
+}
+
+static void fill_quad_clip(uint8_t* fb, const VizViewport* vp,
+                           double x0, double y0, double x1, double y1,
+                           double x2, double y2, double x3, double y3,
+                           Color c, double alpha) {
+    fill_tri_clip(fb, vp, x0, y0, x1, y1, x2, y2, c, alpha);
+    fill_tri_clip(fb, vp, x0, y0, x2, y2, x3, y3, c, alpha);
+}
+
+static void draw_dashed_line_clip(uint8_t* fb, const VizViewport* vp,
+                                  double x0, double y0, double x1, double y1,
+                                  Color c, double alpha) {
     double len = hypot(x1 - x0, y1 - y0);
     if (len < 1.0) return;
     double step = 8.0;
@@ -261,41 +365,46 @@ static void draw_dashed_line(uint8_t* fb, double x0, double y0, double x1, doubl
         double t1 = (double)(i + 1) * step / len;
         if (t0 >= 1.0) break;
         if (t1 > 1.0) t1 = 1.0;
-        draw_capsule(fb,
-                     x0 + t0 * (x1 - x0), y0 + t0 * (y1 - y0),
-                     x0 + t1 * (x1 - x0), y0 + t1 * (y1 - y0),
-                     0.75, c, alpha);
+        draw_capsule_clip(fb, vp,
+                          x0 + t0 * (x1 - x0), y0 + t0 * (y1 - y0),
+                          x0 + t1 * (x1 - x0), y0 + t1 * (y1 - y0),
+                          0.75, c, alpha);
     }
 }
 
-static void draw_circle(uint8_t* fb, double cx, double cy, double r, Color fill, Color border) {
+static void draw_circle_clip(uint8_t* fb, const VizViewport* vp,
+                             double cx, double cy, double r,
+                             Color fill, Color border) {
+    int cx0 = vp ? vp->x0 : 0, cy0 = vp ? vp->y0 : 0;
+    int cx1 = vp ? vp->x1 : VIZ_W, cy1 = vp ? vp->y1 : VIZ_H;
     int minx = (int)floor(cx - r - 2.0), maxx = (int)ceil(cx + r + 2.0);
     int miny = (int)floor(cy - r - 2.0), maxy = (int)ceil(cy + r + 2.0);
     for (int py = miny; py <= maxy; py++) {
         for (int px = minx; px <= maxx; px++) {
             double d = hypot((double)px - cx, (double)py - cy);
             if (d <= r - 0.5) {
-                blend_px(fb, px, py, fill, 1.0);
+                blend_px_clip(fb, px, py, cx0, cy0, cx1, cy1, fill, 1.0);
             } else if (d <= r + 1.0) {
                 double a = (r + 1.0 - d) / 1.5;
-                blend_px(fb, px, py, border, a);
+                blend_px_clip(fb, px, py, cx0, cy0, cx1, cy1, border, a);
             }
         }
     }
 }
 
-static void draw_arrow(uint8_t* fb, double x0, double y0, double x1, double y1,
-                       Color c, double alpha) {
+static void draw_arrow_clip(uint8_t* fb, const VizViewport* vp,
+                            double x0, double y0, double x1, double y1,
+                            Color c, double alpha) {
     double dx = x1 - x0, dy = y1 - y0;
     double len = hypot(dx, dy);
     if (len < 3.0) return;
-    draw_capsule(fb, x0, y0, x1, y1, 1.25, c, alpha);
+    draw_capsule_clip(fb, vp, x0, y0, x1, y1, 1.25, c, alpha);
     double ux = dx / len, uy = dy / len;
     double head = (len < 16.0) ? (0.45 * len) : 8.0;
     double wing = 0.52 * head;
     double bx = x1 - head * ux, by = y1 - head * uy;
-    draw_capsule(fb, x1, y1, bx - wing * uy, by + wing * ux, 1.15, c, alpha);
-    draw_capsule(fb, x1, y1, bx + wing * uy, by - wing * ux, 1.15, c, alpha);
+    draw_capsule_clip(fb, vp, x1, y1, bx - wing * uy, by + wing * ux, 1.15, c, alpha);
+    draw_capsule_clip(fb, vp, x1, y1, bx + wing * uy, by - wing * ux, 1.15, c, alpha);
 }
 
 /* =========================================================================
@@ -539,10 +648,12 @@ static int zlib_compress_fixed(const uint8_t* in, size_t len, ByteBuf* out) {
     BitWriter bw = {out, 0, 0};
     if (bw_put_lsb(&bw, 1, 1) != 0 || bw_put_lsb(&bw, 1, 2) != 0) return -1;
 
-    enum { HASH_SZ = 32768 };
+    enum { HASH_SZ = 32768, WIN_SZ = 32768, MAX_CHAIN = 32 };
     int32_t* head = malloc(HASH_SZ * sizeof(int32_t));
-    if (!head) return -1;
+    int32_t* prev = malloc(WIN_SZ * sizeof(int32_t));
+    if (!head || !prev) { free(head); free(prev); return -1; }
     for (int i = 0; i < HASH_SZ; i++) head[i] = -1;
+    for (int i = 0; i < WIN_SZ; i++) prev[i] = -1;
 
     size_t pos = 0;
     while (pos < len) {
@@ -553,37 +664,54 @@ static int zlib_compress_fixed(const uint8_t* in, size_t len, ByteBuf* out) {
                           ((uint32_t)in[pos + 1] << 5) ^
                           (uint32_t)in[pos + 2]) & (HASH_SZ - 1);
             int32_t cand = head[h];
+            prev[pos & (WIN_SZ - 1)] = cand;
             head[h] = (int32_t)pos;
-            if (cand >= 0 && pos - (size_t)cand <= 32768u) {
+
+            int chain = 0;
+            size_t max_m = len - pos;
+            if (max_m > 258) max_m = 258;
+            while (cand >= 0 && chain < MAX_CHAIN) {
                 size_t dist = pos - (size_t)cand;
-                int mlen = 0;
-                size_t max_m = len - pos;
-                if (max_m > 258) max_m = 258;
-                while ((size_t)mlen < max_m && in[(size_t)cand + (size_t)mlen] == in[pos + (size_t)mlen]) {
-                    mlen++;
+                if (dist == 0 || dist > WIN_SZ) break;
+                if ((size_t)best_len >= max_m ||
+                    in[(size_t)cand + (size_t)best_len] == in[pos + (size_t)best_len]) {
+                    int mlen = 0;
+                    while ((size_t)mlen < max_m &&
+                           in[(size_t)cand + (size_t)mlen] == in[pos + (size_t)mlen]) {
+                        mlen++;
+                    }
+                    if (mlen >= 3 && mlen > best_len) {
+                        best_len = mlen;
+                        best_dist = (int)dist;
+                        if ((size_t)best_len == max_m) break;
+                    }
                 }
-                if (mlen >= 3) {
-                    best_len = mlen;
-                    best_dist = (int)dist;
-                }
+                cand = prev[(size_t)cand & (WIN_SZ - 1)];
+                chain++;
             }
         }
         if (best_len >= 3) {
-            if (deflate_match(&bw, best_len, best_dist) != 0) { free(head); return -1; }
+            if (deflate_match(&bw, best_len, best_dist) != 0) {
+                free(head); free(prev); return -1;
+            }
             for (int k = 1; k < best_len && pos + (size_t)k + 3 <= len; k++) {
                 size_t p2 = pos + (size_t)k;
                 uint32_t h2 = (((uint32_t)in[p2] << 10) ^
                                ((uint32_t)in[p2 + 1] << 5) ^
                                (uint32_t)in[p2 + 2]) & (HASH_SZ - 1);
+                prev[p2 & (WIN_SZ - 1)] = head[h2];
                 head[h2] = (int32_t)p2;
             }
             pos += (size_t)best_len;
         } else {
-            if (deflate_lit_len(&bw, in[pos]) != 0) { free(head); return -1; }
+            if (deflate_lit_len(&bw, in[pos]) != 0) {
+                free(head); free(prev); return -1;
+            }
             pos++;
         }
     }
     free(head);
+    free(prev);
 
     if (deflate_lit_len(&bw, 256) != 0 || bw_flush(&bw) != 0) return -1;
     if (buf_push_be32(out, adler32_calc(in, len)) != 0) return -1;
@@ -616,46 +744,367 @@ static int write_chunk(FILE* f, const char type[4], const uint8_t* data, uint32_
     return 0;
 }
 
-static int write_fctl(FILE* f, uint32_t seq) {
+static int write_fctl_rect(FILE* f, uint32_t seq, int w, int h,
+                           int x_off, int y_off, uint8_t blend_op) {
     uint8_t d[26] = {0};
     d[0] = (uint8_t)(seq >> 24); d[1] = (uint8_t)(seq >> 16);
     d[2] = (uint8_t)(seq >> 8);  d[3] = (uint8_t)seq;
-    d[4] = (uint8_t)(VIZ_W >> 24); d[5] = (uint8_t)(VIZ_W >> 16);
-    d[6] = (uint8_t)(VIZ_W >> 8);  d[7] = (uint8_t)VIZ_W;
-    d[8] = (uint8_t)(VIZ_H >> 24); d[9] = (uint8_t)(VIZ_H >> 16);
-    d[10] = (uint8_t)(VIZ_H >> 8); d[11] = (uint8_t)VIZ_H;
+    d[4] = (uint8_t)(w >> 24);   d[5] = (uint8_t)(w >> 16);
+    d[6] = (uint8_t)(w >> 8);    d[7] = (uint8_t)w;
+    d[8] = (uint8_t)(h >> 24);   d[9] = (uint8_t)(h >> 16);
+    d[10] = (uint8_t)(h >> 8);   d[11] = (uint8_t)h;
+    d[12] = (uint8_t)(x_off >> 24); d[13] = (uint8_t)(x_off >> 16);
+    d[14] = (uint8_t)(x_off >> 8);  d[15] = (uint8_t)x_off;
+    d[16] = (uint8_t)(y_off >> 24); d[17] = (uint8_t)(y_off >> 16);
+    d[18] = (uint8_t)(y_off >> 8);  d[19] = (uint8_t)y_off;
     /* delay = 5 / 100 s (50 ms/frame -> 1.2 s full 0->max->0 loop) */
     d[20] = 0; d[21] = 5;
     d[22] = 0; d[23] = 100;
-    d[24] = 0; /* APNG_DISPOSE_OP_NONE */
-    d[25] = 0; /* APNG_BLEND_OP_SOURCE */
+    d[24] = 0;        /* APNG_DISPOSE_OP_NONE */
+    d[25] = blend_op; /* 0=SOURCE, 1=OVER */
     return write_chunk(f, "fcTL", d, 26);
 }
 
-static void filter_up_scanlines(const uint8_t* fb, uint8_t* out) {
-    const size_t stride = (size_t)VIZ_W * 3;
-    for (int y = 0; y < VIZ_H; y++) {
-        const uint8_t* cur = fb + (size_t)y * stride;
-        const uint8_t* prev = (y > 0) ? (cur - stride) : NULL;
-        uint8_t* dst = out + (size_t)y * (stride + 1);
-        dst[0] = 2; /* PNG Up filter */
-        for (size_t x = 0; x < stride; x++) {
-            dst[1 + x] = (uint8_t)(cur[x] - (prev ? prev[x] : 0));
+static void filter_indexed_subframe(const uint8_t* sub, int w, int h,
+                                    int is_delta, uint8_t* out) {
+    for (int y = 0; y < h; y++) {
+        const uint8_t* cur = sub + (size_t)y * (size_t)w;
+        const uint8_t* prev = (y > 0) ? (cur - w) : NULL;
+        uint8_t* dst = out + (size_t)y * ((size_t)w + 1);
+
+        int z_none = 0, z_sub = 0, z_up = 0;
+        for (int x = 0; x < w; x++) {
+            uint8_t c = cur[x];
+            if (c == 0) z_none++;
+            if (!is_delta && (uint8_t)(c - (x > 0 ? cur[x - 1] : 0)) == 0) z_sub++;
+            if ((uint8_t)(c - (prev ? prev[x] : 0)) == 0) z_up++;
         }
+
+        uint8_t ftype = 0;
+        int best_z = z_none;
+        if (z_up > best_z) { best_z = z_up; ftype = 2; }
+        if (!is_delta && z_sub > best_z) { ftype = 1; }
+
+        dst[0] = ftype;
+        if (ftype == 0) {
+            memcpy(dst + 1, cur, (size_t)w);
+        } else if (ftype == 1) {
+            for (int x = 0; x < w; x++) {
+                dst[1 + x] = (uint8_t)(cur[x] - (x > 0 ? cur[x - 1] : 0));
+            }
+        } else {
+            for (int x = 0; x < w; x++) {
+                dst[1 + x] = (uint8_t)(cur[x] - (prev ? prev[x] : 0));
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * 256-Color Engineered Palette & Fast 5-5-5 LUT Quantizer
+ * ========================================================================= */
+
+typedef struct {
+    uint8_t pal[256][3];
+    uint8_t lut[32 * 32 * 32];
+} VizPalette;
+
+static void init_viz_palette(VizPalette* vp) {
+    int n = 0;
+    /* Index 0 reserved for transparent delta pixel */
+    vp->pal[n][0] = 0; vp->pal[n][1] = 0; vp->pal[n][2] = 0; n++;
+
+    static const Color exact[18] = {
+        {15, 23, 42},    /* bg */
+        {30, 41, 59},    /* bar_bg */
+        {18, 27, 48},    /* panel_bg */
+        {24, 35, 58},    /* panel_hdr */
+        {51, 65, 85},    /* border_c */
+        {26, 36, 58},    /* grid_c */
+        {100, 116, 139}, /* ref_c */
+        {241, 245, 249}, /* txt_hi */
+        {148, 163, 184}, /* txt_lo */
+        {251, 146, 60},  /* c_load */
+        {52, 211, 153},  /* c_react */
+        {248, 250, 252}, /* c_node */
+        {254, 240, 138}, /* peak_c */
+        {34, 211, 238},  /* pos_T */
+        {244, 114, 182}, /* neg_T */
+        {245, 158, 11},  /* pos_M */
+        {239, 68, 68},   /* neg_M */
+        {120, 135, 156}  /* spare light gray */
+    };
+    for (int i = 0; i < 18; i++) {
+        vp->pal[n][0] = exact[i].r;
+        vp->pal[n][1] = exact[i].g;
+        vp->pal[n][2] = exact[i].b;
+        n++;
+    }
+
+    /* 64-step heatmap ramp */
+    for (int i = 0; i < 64; i++) {
+        Color c = force_heatmap((double)i / 63.0);
+        vp->pal[n][0] = c.r; vp->pal[n][1] = c.g; vp->pal[n][2] = c.b; n++;
+    }
+
+    /* Anti-aliased & shaded blends over panel_bg (18,27,48) and grid_c (26,36,58) */
+    const Color pbg = {18, 27, 48};
+    const Color pgrid = {26, 36, 58};
+    const Color bbg = {30, 41, 59};
+    const Color diag_cols[4] = {
+        {34, 211, 238}, {244, 114, 182}, {245, 158, 11}, {239, 68, 68}
+    };
+    for (int d = 0; d < 4; d++) {
+        Color c1 = lerp_color(pbg, diag_cols[d], 0.26);
+        Color c2 = lerp_color(pgrid, diag_cols[d], 0.26);
+        Color c3 = lerp_color(pbg, diag_cols[d], 0.55);
+        Color c4 = lerp_color(pbg, diag_cols[d], 0.80);
+        vp->pal[n][0] = c1.r; vp->pal[n][1] = c1.g; vp->pal[n][2] = c1.b; n++;
+        vp->pal[n][0] = c2.r; vp->pal[n][1] = c2.g; vp->pal[n][2] = c2.b; n++;
+        vp->pal[n][0] = c3.r; vp->pal[n][1] = c3.g; vp->pal[n][2] = c3.b; n++;
+        vp->pal[n][0] = c4.r; vp->pal[n][1] = c4.g; vp->pal[n][2] = c4.b; n++;
+    }
+
+    /* Anti-aliased blends for 16 heatmap samples over panel_bg */
+    for (int i = 0; i < 16; i++) {
+        Color hc = force_heatmap((double)i / 15.0);
+        Color b1 = lerp_color(pbg, hc, 0.33);
+        Color b2 = lerp_color(pbg, hc, 0.67);
+        vp->pal[n][0] = b1.r; vp->pal[n][1] = b1.g; vp->pal[n][2] = b1.b; n++;
+        vp->pal[n][0] = b2.r; vp->pal[n][1] = b2.g; vp->pal[n][2] = b2.b; n++;
+    }
+
+    /* Blends for reference, arrows, nodes, and HUD text */
+    const Color aa_cols[5] = {
+        {100, 116, 139}, {251, 146, 60}, {52, 211, 153}, {248, 250, 252}, {148, 163, 184}
+    };
+    for (int i = 0; i < 5; i++) {
+        Color b1 = lerp_color(pbg, aa_cols[i], 0.25);
+        Color b2 = lerp_color(pbg, aa_cols[i], 0.50);
+        Color b3 = lerp_color(pbg, aa_cols[i], 0.75);
+        Color b4 = lerp_color(bbg, aa_cols[i], 0.50);
+        vp->pal[n][0] = b1.r; vp->pal[n][1] = b1.g; vp->pal[n][2] = b1.b; n++;
+        vp->pal[n][0] = b2.r; vp->pal[n][1] = b2.g; vp->pal[n][2] = b2.b; n++;
+        vp->pal[n][0] = b3.r; vp->pal[n][1] = b3.g; vp->pal[n][2] = b3.b; n++;
+        vp->pal[n][0] = b4.r; vp->pal[n][1] = b4.g; vp->pal[n][2] = b4.b; n++;
+    }
+
+    /* Fill remaining slots (up to 256) with a compact RGB cube sample */
+    for (int r = 0; r < 5 && n < 256; r++) {
+        for (int g = 0; g < 5 && n < 256; g++) {
+            for (int b = 0; b < 4 && n < 256; b++) {
+                vp->pal[n][0] = (uint8_t)(r * 63);
+                vp->pal[n][1] = (uint8_t)(g * 63);
+                vp->pal[n][2] = (uint8_t)(b * 85);
+                n++;
+            }
+        }
+    }
+
+    /* Build 5-5-5 nearest-color LUT into indices 1..255 */
+    for (int r5 = 0; r5 < 32; r5++) {
+        int rv = (r5 << 3) | (r5 >> 2);
+        for (int g5 = 0; g5 < 32; g5++) {
+            int gv = (g5 << 3) | (g5 >> 2);
+            for (int b5 = 0; b5 < 32; b5++) {
+                int bv = (b5 << 3) | (b5 >> 2);
+                int best_idx = 1;
+                int best_d = 0x7FFFFFFF;
+                for (int k = 1; k < 256; k++) {
+                    int dr = rv - (int)vp->pal[k][0];
+                    int dg = gv - (int)vp->pal[k][1];
+                    int db = bv - (int)vp->pal[k][2];
+                    int d = dr * dr + dg * dg + db * db;
+                    if (d < best_d) {
+                        best_d = d;
+                        best_idx = k;
+                    }
+                }
+                vp->lut[(r5 << 10) | (g5 << 5) | b5] = (uint8_t)best_idx;
+            }
+        }
+    }
+}
+
+static void quantize_frame(const VizPalette* vp, const uint8_t* rgb_fb, uint8_t* out_idx) {
+    const size_t npx = (size_t)VIZ_W * (size_t)VIZ_H;
+    for (size_t p = 0; p < npx; p++) {
+        uint8_t r = rgb_fb[p * 3 + 0];
+        uint8_t g = rgb_fb[p * 3 + 1];
+        uint8_t b = rgb_fb[p * 3 + 2];
+        /* Fast exact match for common solid UI/background/grid indices 1..6 */
+        if (r == 18 && g == 27 && b == 48) { out_idx[p] = 3; continue; }
+        if (r == 26 && g == 36 && b == 58) { out_idx[p] = 6; continue; }
+        if (r == 15 && g == 23 && b == 42) { out_idx[p] = 1; continue; }
+        if (r == 30 && g == 41 && b == 59) { out_idx[p] = 2; continue; }
+        if (r == 24 && g == 35 && b == 58) { out_idx[p] = 4; continue; }
+        if (r == 51 && g == 65 && b == 85) { out_idx[p] = 5; continue; }
+        out_idx[p] = vp->lut[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
+    }
+}
+
+/* =========================================================================
+ * Diagram Panel Rendering (T / N and M)
+ * ========================================================================= */
+
+typedef struct {
+    size_t n_pts;
+    double px[VIZ_MAX_STATIONS], py[VIZ_MAX_STATIONS], pz[VIZ_MAX_STATIONS];
+    double ux[VIZ_MAX_STATIONS], uy[VIZ_MAX_STATIONS], uz[VIZ_MAX_STATIONS];
+    double fx[VIZ_MAX_STATIONS], fy[VIZ_MAX_STATIONS], fz[VIZ_MAX_STATIONS];
+    double mx[VIZ_MAX_STATIONS], my[VIZ_MAX_STATIONS], mz[VIZ_MAX_STATIONS];
+    double force_norm[VIZ_MAX_STATIONS];
+    double ey[3], ez[3];
+} VizMemberCurve;
+
+typedef enum {
+    DIAG_SHEAR_T = 0,
+    DIAG_AXIAL_N,
+    DIAG_MOMENT_M
+} DiagKind;
+
+static void compute_diag_offset(const VizMemberCurve* cv, size_t s, CamMode cam,
+                                DiagKind kind, double max_val, double lobe_px,
+                                double alpha, double nx_scr, double ny_scr,
+                                double* out_ox, double* out_oy, double* out_signed) {
+    *out_ox = 0.0;
+    *out_oy = 0.0;
+    *out_signed = 0.0;
+    if (max_val <= 1e-12) return;
+
+    if (kind == DIAG_AXIAL_N) {
+        double v = cv->fx[s];
+        double mag = alpha * (v / max_val) * lobe_px;
+        *out_ox = nx_scr * mag;
+        *out_oy = ny_scr * mag;
+        *out_signed = v;
+        return;
+    }
+
+    double vx, vy, vz, sgn_val;
+    if (kind == DIAG_SHEAR_T) {
+        vx = cv->fy[s] * cv->ey[0] + cv->fz[s] * cv->ez[0];
+        vy = cv->fy[s] * cv->ey[1] + cv->fz[s] * cv->ez[1];
+        vz = cv->fy[s] * cv->ey[2] + cv->fz[s] * cv->ez[2];
+        sgn_val = (fabs(cv->fy[s]) >= fabs(cv->fz[s])) ? cv->fy[s] : cv->fz[s];
+    } else {
+        /* Tension-side bending moment extrusion */
+        vx = -cv->mz[s] * cv->ey[0] + cv->my[s] * cv->ez[0];
+        vy = -cv->mz[s] * cv->ey[1] + cv->my[s] * cv->ez[1];
+        vz = -cv->mz[s] * cv->ey[2] + cv->my[s] * cv->ez[2];
+        sgn_val = (fabs(cv->mz[s]) >= fabs(cv->my[s])) ? -cv->mz[s] : cv->my[s];
+    }
+
+    double du, dv;
+    project_vec(cam, vx, vy, vz, &du, &dv);
+    double v3_mag = sqrt(vx * vx + vy * vy + vz * vz);
+    double p_mag = hypot(du, dv);
+    *out_signed = sgn_val;
+
+    if (v3_mag <= 1e-12) return;
+    if (p_mag / v3_mag < 0.35) {
+        /* Transverse vector is foreshortened into screen depth: use 2D member normal */
+        double mag = alpha * (sgn_val / max_val) * lobe_px;
+        *out_ox = nx_scr * mag;
+        *out_oy = ny_scr * mag;
+    } else {
+        double scale = alpha * (v3_mag / max_val) * lobe_px / p_mag;
+        *out_ox = du * scale;
+        *out_oy = -dv * scale;
+    }
+}
+
+static void render_diagram_panel(uint8_t* fb, const VizViewport* vp,
+                                   const VizMemberCurve* curves, int nm,
+                                   CamMode cam, DiagKind kind, double max_val,
+                                   double lobe_px, double alpha) {
+    const Color base_c = {148, 163, 184};
+    const Color pos_c = (kind == DIAG_MOMENT_M) ? (Color){245, 158, 11} : (Color){34, 211, 238};
+    const Color neg_c = (kind == DIAG_MOMENT_M) ? (Color){239, 68, 68}  : (Color){244, 114, 182};
+    const Color peak_c = {254, 240, 138};
+    const Color peak_b = {15, 23, 42};
+
+    double peak_x = 0.0, peak_y = 0.0, peak_mag = -1.0;
+
+    for (int mi = 0; mi < nm; mi++) {
+        const VizMemberCurve* cv = &curves[mi];
+        if (cv->n_pts < 2) continue;
+
+        double bx[VIZ_MAX_STATIONS], by[VIZ_MAX_STATIONS];
+        double dx_p[VIZ_MAX_STATIONS], dy_p[VIZ_MAX_STATIONS];
+        double sgn[VIZ_MAX_STATIONS];
+
+        for (size_t s = 0; s < cv->n_pts; s++) {
+            double u, v;
+            project_vec(cam, cv->px[s], cv->py[s], cv->pz[s], &u, &v);
+            world_to_screen(vp, u, v, &bx[s], &by[s]);
+        }
+
+        double m_dx = bx[cv->n_pts - 1] - bx[0];
+        double m_dy = by[cv->n_pts - 1] - by[0];
+        double m_len = hypot(m_dx, m_dy);
+        double nx_scr = (m_len > 1e-6) ? (-m_dy / m_len) : 0.0;
+        double ny_scr = (m_len > 1e-6) ? (m_dx / m_len) : -1.0;
+
+        for (size_t s = 0; s < cv->n_pts; s++) {
+            double ox, oy;
+            compute_diag_offset(cv, s, cam, kind, max_val, lobe_px, alpha,
+                                nx_scr, ny_scr, &ox, &oy, &sgn[s]);
+            dx_p[s] = bx[s] + ox;
+            dy_p[s] = by[s] + oy;
+
+            double mag = fabs(sgn[s]);
+            if (max_val > 1e-12 && mag > peak_mag) {
+                peak_mag = mag;
+                peak_x = dx_p[s];
+                peak_y = dy_p[s];
+            }
+        }
+
+        if (max_val > 1e-12 && alpha > 0.01) {
+            for (size_t s = 0; s + 1 < cv->n_pts; s++) {
+                double mid_s = 0.5 * (sgn[s] + sgn[s + 1]);
+                Color col = (mid_s >= 0.0) ? pos_c : neg_c;
+                fill_quad_clip(fb, vp,
+                               bx[s], by[s], bx[s + 1], by[s + 1],
+                               dx_p[s + 1], dy_p[s + 1], dx_p[s], dy_p[s],
+                               col, 0.26);
+                if ((s % 2) == 0) {
+                    draw_capsule_clip(fb, vp, bx[s], by[s], dx_p[s], dy_p[s],
+                                      0.65, col, 0.45);
+                }
+            }
+            /* End caps & outer curve */
+            Color c0 = (sgn[0] >= 0.0) ? pos_c : neg_c;
+            Color c1 = (sgn[cv->n_pts - 1] >= 0.0) ? pos_c : neg_c;
+            draw_capsule_clip(fb, vp, bx[0], by[0], dx_p[0], dy_p[0], 0.9, c0, 0.75);
+            draw_capsule_clip(fb, vp,
+                              bx[cv->n_pts - 1], by[cv->n_pts - 1],
+                              dx_p[cv->n_pts - 1], dy_p[cv->n_pts - 1],
+                              0.9, c1, 0.75);
+            for (size_t s = 0; s + 1 < cv->n_pts; s++) {
+                double mid_s = 0.5 * (sgn[s] + sgn[s + 1]);
+                Color col = (mid_s >= 0.0) ? pos_c : neg_c;
+                draw_capsule_clip(fb, vp,
+                                  dx_p[s], dy_p[s], dx_p[s + 1], dy_p[s + 1],
+                                  1.35, col, 0.95);
+            }
+        }
+
+        /* Baseline undeformed member line */
+        draw_capsule_clip(fb, vp,
+                          bx[0], by[0], bx[cv->n_pts - 1], by[cv->n_pts - 1],
+                          1.05, base_c, 0.75);
+    }
+
+    if (max_val > 1e-12 && peak_mag > 1e-12 && alpha > 0.05) {
+        draw_circle_clip(fb, vp, peak_x, peak_y, 3.6, peak_c, peak_b);
     }
 }
 
 /* =========================================================================
  * Main Structural APNG Render Entrypoint
  * ========================================================================= */
-
-typedef struct {
-    size_t n_pts;
-    double x[VIZ_MAX_STATIONS];
-    double px[VIZ_MAX_STATIONS], py[VIZ_MAX_STATIONS], pz[VIZ_MAX_STATIONS];
-    double ux[VIZ_MAX_STATIONS], uy[VIZ_MAX_STATIONS], uz[VIZ_MAX_STATIONS];
-    double force_norm[VIZ_MAX_STATIONS];
-} VizMemberCurve;
 
 int example_render_apng(const StressModel* model, size_t case_idx, const char* out_path) {
     if (!model || !out_path || case_idx >= stress_model_get_num_load_cases(model)) {
@@ -681,16 +1130,24 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
     double* j_xyz = calloc((size_t)nj * 3, sizeof(double));
     VizMemberCurve* curves = nm > 0 ? calloc((size_t)nm, sizeof(VizMemberCurve)) : NULL;
     uint8_t* fb = malloc((size_t)VIZ_W * VIZ_H * 3);
-    uint8_t* filt = malloc((size_t)VIZ_H * ((size_t)VIZ_W * 3 + 1));
-    if (!xy_uv || !xz_uv || !j_xyz || (nm > 0 && !curves) || !fb || !filt) {
-        free(xy_uv); free(xz_uv); free(j_xyz); free(curves); free(fb); free(filt);
+    uint8_t* cur_idx = malloc((size_t)VIZ_W * VIZ_H);
+    uint8_t* prev_idx = malloc((size_t)VIZ_W * VIZ_H);
+    uint8_t* sub_idx = malloc((size_t)VIZ_W * VIZ_H);
+    uint8_t* filt = malloc((size_t)VIZ_H * ((size_t)VIZ_W + 1));
+    VizPalette* vpal = malloc(sizeof(VizPalette));
+    if (!xy_uv || !xz_uv || !j_xyz || (nm > 0 && !curves) ||
+        !fb || !cur_idx || !prev_idx || !sub_idx || !filt || !vpal) {
+        free(xy_uv); free(xz_uv); free(j_xyz); free(curves);
+        free(fb); free(cur_idx); free(prev_idx); free(sub_idx); free(filt); free(vpal);
         fprintf(stderr, "Error: out of memory allocating APNG buffers.\n");
         return -1;
     }
+    init_viz_palette(vpal);
 
     if (stress_model_project_joints(model, case_idx, 0.0, STRESS_VIEW_XY, xy_uv) != 0 ||
         stress_model_project_joints(model, case_idx, 0.0, STRESS_VIEW_XZ, xz_uv) != 0) {
-        free(xy_uv); free(xz_uv); free(j_xyz); free(curves); free(fb); free(filt);
+        free(xy_uv); free(xz_uv); free(j_xyz); free(curves);
+        free(fb); free(cur_idx); free(prev_idx); free(sub_idx); free(filt); free(vpal);
         return -1;
     }
 
@@ -741,7 +1198,10 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                               strncmp(mtype, "SPACE TRUSS", 11) == 0));
 
     double max_force_mag = 0.0;
+    double max_axial_mag = 0.0;
+    double max_shear_mag = 0.0;
     double max_moment_mag = 0.0;
+
     for (int mi = 0; mi < nm; mi++) {
         const Member* mem = stress_model_get_member(model, mi);
         int j1 = find_j_idx(model, stress_member_get_j1_id(mem));
@@ -761,7 +1221,7 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
             n_st = 2;
             st[0].x = 0.0; st[1].x = L;
             for (int k = 0; k < 6; k++) {
-                st[0].forces[k] = mf12[mi * 12 + k] * (k < 3 ? 1.0 : 1.0);
+                st[0].forces[k] = mf12[mi * 12 + k];
                 st[1].forces[k] = mf12[mi * 12 + 6 + k];
             }
         }
@@ -769,6 +1229,10 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
 
         double R[3][3];
         build_rot_3d(dx, dy, dz, L, stress_member_get_beta(mem), R);
+        for (int k = 0; k < 3; k++) {
+            curves[mi].ey[k] = R[1][k];
+            curves[mi].ez[k] = R[2][k];
+        }
 
         double u1_loc[3] = {0}, u2_loc[3] = {0};
         for (int r = 0; r < 3; r++) {
@@ -832,7 +1296,6 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
         for (size_t s = 0; s < n_st; s++) {
             double xi = st[s].x / L;
             double wx = u1_loc[0] * (1.0 - xi) + u2_loc[0] * xi;
-            curves[mi].x[s] = st[s].x;
             curves[mi].px[s] = j_xyz[j1 * 3 + 0] + xi * dx;
             curves[mi].py[s] = j_xyz[j1 * 3 + 1] + xi * dy;
             curves[mi].pz[s] = j_xyz[j1 * 3 + 2] + xi * dz;
@@ -840,47 +1303,35 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
             curves[mi].uy[s] = R[0][1] * wx + R[1][1] * wy[s] + R[2][1] * wz[s];
             curves[mi].uz[s] = R[0][2] * wx + R[1][2] * wy[s] + R[2][2] * wz[s];
 
+            curves[mi].fx[s] = st[s].forces[0];
+            curves[mi].fy[s] = st[s].forces[1];
+            curves[mi].fz[s] = st[s].forces[2];
+            curves[mi].mx[s] = st[s].forces[3];
+            curves[mi].my[s] = st[s].forces[4];
+            curves[mi].mz[s] = st[s].forces[5];
+
             double fmag = sqrt(st[s].forces[0] * st[s].forces[0] +
                                st[s].forces[1] * st[s].forces[1] +
                                st[s].forces[2] * st[s].forces[2]);
-            double mmag = sqrt(st[s].forces[3] * st[s].forces[3] +
-                               st[s].forces[4] * st[s].forces[4] +
-                               st[s].forces[5] * st[s].forces[5]);
+            double amag = fabs(st[s].forces[0]);
+            double smag = hypot(st[s].forces[1], st[s].forces[2]);
+            double bmag = hypot(st[s].forces[4], st[s].forces[5]);
             if (fmag > max_force_mag) max_force_mag = fmag;
-            if (mmag > max_moment_mag) max_moment_mag = mmag;
+            if (amag > max_axial_mag) max_axial_mag = amag;
+            if (smag > max_shear_mag) max_shear_mag = smag;
+            if (bmag > max_moment_mag) max_moment_mag = bmag;
         }
     }
 
-    /* Normalize member force intensity */
-    double norm_denom = (max_moment_mag > 1e-12 || max_force_mag > 1e-12) ? 1.0 : 1.0;
-    (void)norm_denom;
     for (int mi = 0; mi < nm; mi++) {
-        const Member* mem = stress_model_get_member(model, mi);
-        int j1 = find_j_idx(model, stress_member_get_j1_id(mem));
-        int j2 = find_j_idx(model, stress_member_get_j2_id(mem));
-        if (j1 < 0 || j2 < 0 || curves[mi].n_pts == 0) continue;
-        double dx = j_xyz[j2 * 3 + 0] - j_xyz[j1 * 3 + 0];
-        double dy = j_xyz[j2 * 3 + 1] - j_xyz[j1 * 3 + 1];
-        double dz = j_xyz[j2 * 3 + 2] - j_xyz[j1 * 3 + 2];
-        double L = sqrt(dx * dx + dy * dy + dz * dz);
-        StressSegmentForce st[VIZ_MAX_STATIONS];
-        size_t n_st = stress_model_eval_member_segments(model, case_idx, mi, VIZ_STATIONS,
-                                                        st, VIZ_MAX_STATIONS);
         for (size_t s = 0; s < curves[mi].n_pts; s++) {
-            double fmag = 0.0, mmag = 0.0;
-            if (n_st == curves[mi].n_pts) {
-                fmag = sqrt(st[s].forces[0] * st[s].forces[0] +
-                            st[s].forces[1] * st[s].forces[1] +
-                            st[s].forces[2] * st[s].forces[2]);
-                mmag = sqrt(st[s].forces[3] * st[s].forces[3] +
-                            st[s].forces[4] * st[s].forces[4] +
-                            st[s].forces[5] * st[s].forces[5]);
-            }
+            double fmag = sqrt(curves[mi].fx[s] * curves[mi].fx[s] +
+                               curves[mi].fy[s] * curves[mi].fy[s] +
+                               curves[mi].fz[s] * curves[mi].fz[s]);
+            double bmag = hypot(curves[mi].my[s], curves[mi].mz[s]);
             double rf = (max_force_mag > 1e-12) ? (fmag / max_force_mag) : 0.0;
-            double rm = (max_moment_mag > 1e-12) ? (mmag / max_moment_mag) : 0.0;
-            double val = (rf > rm) ? rf : rm;
-            (void)L;
-            curves[mi].force_norm[s] = val;
+            double rm = (max_moment_mag > 1e-12) ? (bmag / max_moment_mag) : 0.0;
+            curves[mi].force_norm[s] = (rf > rm) ? rf : rm;
         }
     }
 
@@ -918,18 +1369,10 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
     if (span < 1e-6) span = 1.0;
 
     double disp_scale = (max_proj_disp > 1e-12) ? ((0.14 * span) / max_proj_disp) : 0.0;
-    double pad_u = 0.16 * span, pad_v = 0.18 * span;
-    double view_u0 = min_u - pad_u, view_u1 = max_u + pad_u;
-    double view_v0 = min_v - pad_v, view_v1 = max_v + pad_v;
 
-    const int plot_x0 = 36, plot_y0 = 56, plot_w = VIZ_W - 72, plot_h = VIZ_H - 122;
-    double sx = (double)plot_w / (view_u1 - view_u0);
-    double sy = (double)plot_h / (view_v1 - view_v0);
-    double px_scale = (sx < sy) ? sx : sy;
-    double mid_u = 0.5 * (view_u0 + view_u1);
-    double mid_v = 0.5 * (view_v0 + view_v1);
-    double scr_cx = plot_x0 + 0.5 * plot_w;
-    double scr_cy = plot_y0 + 0.5 * plot_h;
+    VizViewport vp_top = make_viewport(16, 54, 1068, 370, min_u, max_u, min_v, max_v, 0.18, 24);
+    VizViewport vp_bl  = make_viewport(16, 436, 526, 264, min_u, max_u, min_v, max_v, 0.30, 24);
+    VizViewport vp_br  = make_viewport(558, 436, 526, 264, min_u, max_u, min_v, max_v, 0.30, 24);
 
     /* Max reaction & applied force for arrow scaling */
     double max_react = 0.0;
@@ -950,10 +1393,11 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
     }
     double arrow_ref = (max_react > max_jload) ? max_react : max_jload;
 
-    /* Open output file and write APNG */
+    /* Open output file and write 8-bit Indexed Palette Delta APNG */
     FILE* fp = fopen(out_path, "wb");
     if (!fp) {
-        free(xy_uv); free(xz_uv); free(j_xyz); free(curves); free(fb); free(filt);
+        free(xy_uv); free(xz_uv); free(j_xyz); free(curves);
+        free(fb); free(cur_idx); free(prev_idx); free(sub_idx); free(filt); free(vpal);
         fprintf(stderr, "Error: cannot open '%s' for writing.\n", out_path);
         return -1;
     }
@@ -961,21 +1405,25 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
     static const uint8_t png_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (fwrite(png_sig, 1, 8, fp) != 8) {
         fclose(fp);
-        free(xy_uv); free(xz_uv); free(j_xyz); free(curves); free(fb); free(filt);
+        free(xy_uv); free(xz_uv); free(j_xyz); free(curves);
+        free(fb); free(cur_idx); free(prev_idx); free(sub_idx); free(filt); free(vpal);
         return -1;
     }
 
     uint8_t ihdr[13] = {
         (uint8_t)(VIZ_W >> 24), (uint8_t)(VIZ_W >> 16), (uint8_t)(VIZ_W >> 8), (uint8_t)VIZ_W,
         (uint8_t)(VIZ_H >> 24), (uint8_t)(VIZ_H >> 16), (uint8_t)(VIZ_H >> 8), (uint8_t)VIZ_H,
-        8, 2, 0, 0, 0 /* 8-bit RGB */
+        8, 3, 0, 0, 0 /* 8-bit indexed palette */
     };
+    uint8_t trns[1] = {0}; /* Index 0 is transparent; 1..255 are opaque */
     uint8_t actl[8] = {
         0, 0, 0, VIZ_FRAMES,
         0, 0, 0, 0 /* loop infinitely */
     };
 
     int io_err = (write_chunk(fp, "IHDR", ihdr, 13) != 0) ||
+                 (write_chunk(fp, "PLTE", &vpal->pal[0][0], 256 * 3) != 0) ||
+                 (write_chunk(fp, "tRNS", trns, 1) != 0) ||
                  (write_chunk(fp, "acTL", actl, 8) != 0);
 
     ByteBuf zbuf = {0};
@@ -984,7 +1432,10 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
 
     const Color bg = {15, 23, 42};
     const Color bar_bg = {30, 41, 59};
-    const Color grid_c = {30, 41, 59};
+    const Color panel_bg = {18, 27, 48};
+    const Color panel_hdr = {24, 35, 58};
+    const Color border_c = {51, 65, 85};
+    const Color grid_c = {26, 36, 58};
     const Color ref_c = {100, 116, 139};
     const Color txt_hi = {241, 245, 249};
     const Color txt_lo = {148, 163, 184};
@@ -1002,23 +1453,32 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
     for (int f = 0; f < VIZ_FRAMES && !io_err; f++) {
         double alpha = 0.5 * (1.0 - cos((2.0 * VIZ_PI * (double)f) / (double)VIZ_FRAMES));
 
-        /* 1. Clear background & subtle engineering grid */
+        /* 1. Clear background & draw 3 panel frames */
         fill_rect(fb, 0, 0, VIZ_W, VIZ_H, bg);
-        for (int gx = plot_x0; gx <= plot_x0 + plot_w; gx += 40) {
-            fill_rect(fb, gx, plot_y0, 1, plot_h, grid_c);
-        }
-        for (int gy = plot_y0; gy <= plot_y0 + plot_h; gy += 40) {
-            fill_rect(fb, plot_x0, gy, plot_w, 1, grid_c);
+        fill_rect(fb, 0, 0, VIZ_W, 44, bar_bg);
+        fill_rect(fb, 0, VIZ_H - 48, VIZ_W, 48, bar_bg);
+
+        const VizViewport* panels[3] = {&vp_top, &vp_bl, &vp_br};
+        for (int p = 0; p < 3; p++) {
+            const VizViewport* vp = panels[p];
+            int pw = vp->x1 - vp->x0;
+            int ph = vp->y1 - vp->y0;
+            fill_rect(fb, vp->x0, vp->y0, pw, ph, panel_bg);
+            for (int gx = vp->x0 + 40; gx < vp->x1; gx += 40) {
+                fill_rect(fb, gx, vp->y0 + 22, 1, ph - 22, grid_c);
+            }
+            for (int gy = vp->y0 + 22 + 40; gy < vp->y1; gy += 40) {
+                fill_rect(fb, vp->x0, gy, pw, 1, grid_c);
+            }
+            fill_rect(fb, vp->x0, vp->y0, pw, 22, panel_hdr);
+            stroke_rect(fb, vp->x0, vp->y0, pw, ph, border_c);
         }
 
-        /* 2. Header & HUD bars */
-        fill_rect(fb, 0, 0, VIZ_W, 46, bar_bg);
-        fill_rect(fb, 0, VIZ_H - 54, VIZ_W, 54, bar_bg);
-
+        /* 2. Top Header */
         char hdr_line[128];
         snprintf(hdr_line, sizeof(hdr_line), "%s",
                  (title && title[0]) ? title : "STRESS Solver");
-        draw_text(fb, 18, 10, 2, txt_hi, hdr_line);
+        draw_text(fb, 18, 9, 2, txt_hi, hdr_line);
 
         char sub_line[128];
         snprintf(sub_line, sizeof(sub_line), "%s | CASE %zu%s%s",
@@ -1026,30 +1486,43 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                  case_idx + 1,
                  (ctitle && ctitle[0]) ? ": " : "",
                  (ctitle && ctitle[0]) ? ctitle : "");
-        draw_text(fb, 18, 30, 1, txt_lo, sub_line);
+        draw_text(fb, 18, 29, 1, txt_lo, sub_line);
 
-        /* 3. Undeformed dashed reference members */
+        fill_rect(fb, VIZ_W - 210, 10, 8, 8, c_load);
+        draw_text(fb, VIZ_W - 197, 10, 1, txt_lo, "LOAD");
+        fill_rect(fb, VIZ_W - 140, 10, 8, 8, c_react);
+        draw_text(fb, VIZ_W - 127, 10, 1, txt_lo, "REACTION");
+        fill_rect(fb, VIZ_W - 210, 24, 8, 8, ref_c);
+        draw_text(fb, VIZ_W - 197, 24, 1, txt_lo, "UNDEFORMED");
+
+        /* Panel Titles */
+        draw_text(fb, vp_top.x0 + 10, vp_top.y0 + 7, 1, txt_hi,
+                  "DISLOCATIONS & FORCE INTENSITY");
+        char disp_lbl[64];
+        snprintf(disp_lbl, sizeof(disp_lbl), "MAX DISP: %.4f %s",
+                 alpha * max_joint_disp_3d, lu);
+        draw_text(fb, vp_top.x1 - 165, vp_top.y0 + 7, 1, txt_lo, disp_lbl);
+
+        /* 3. Top Panel: Undeformed dashed reference */
         for (int mi = 0; mi < nm; mi++) {
             const Member* mem = stress_model_get_member(model, mi);
             int j1 = find_j_idx(model, stress_member_get_j1_id(mem));
             int j2 = find_j_idx(model, stress_member_get_j2_id(mem));
             if (j1 < 0 || j2 < 0) continue;
-            double u1, v1, u2, v2;
+            double u1, v1, u2, v2, x1, y1, x2, y2;
             project_vec(cam, j_xyz[j1 * 3 + 0], j_xyz[j1 * 3 + 1], j_xyz[j1 * 3 + 2], &u1, &v1);
             project_vec(cam, j_xyz[j2 * 3 + 0], j_xyz[j2 * 3 + 1], j_xyz[j2 * 3 + 2], &u2, &v2);
-            double x1 = scr_cx + (u1 - mid_u) * px_scale;
-            double y1 = scr_cy - (v1 - mid_v) * px_scale;
-            double x2 = scr_cx + (u2 - mid_u) * px_scale;
-            double y2 = scr_cy - (v2 - mid_v) * px_scale;
-            draw_dashed_line(fb, x1, y1, x2, y2, ref_c, 0.45);
+            world_to_screen(&vp_top, u1, v1, &x1, &y1);
+            world_to_screen(&vp_top, u2, v2, &x2, &y2);
+            draw_dashed_line_clip(fb, &vp_top, x1, y1, x2, y2, ref_c, 0.45);
         }
 
-        /* 4. Deformed elastic member curves colored by alpha * normalized force */
+        /* 4. Top Panel: Deformed elastic member curves */
         for (int mi = 0; mi < nm; mi++) {
             const VizMemberCurve* cv = &curves[mi];
             if (cv->n_pts < 2) continue;
             for (size_t s = 0; s + 1 < cv->n_pts; s++) {
-                double u0, v0, u1, v1;
+                double u0, v0, u1, v1, sx0, sy0, sx1, sy1;
                 project_vec(cam,
                             cv->px[s] + alpha * disp_scale * cv->ux[s],
                             cv->py[s] + alpha * disp_scale * cv->uy[s],
@@ -1060,16 +1533,15 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                             cv->py[s + 1] + alpha * disp_scale * cv->uy[s + 1],
                             cv->pz[s + 1] + alpha * disp_scale * cv->uz[s + 1],
                             &u1, &v1);
-                double sx0 = scr_cx + (u0 - mid_u) * px_scale;
-                double sy0 = scr_cy - (v0 - mid_v) * px_scale;
-                double sx1 = scr_cx + (u1 - mid_u) * px_scale;
-                double sy1 = scr_cy - (v1 - mid_v) * px_scale;
+                world_to_screen(&vp_top, u0, v0, &sx0, &sy0);
+                world_to_screen(&vp_top, u1, v1, &sx1, &sy1);
                 double fnorm = alpha * 0.5 * (cv->force_norm[s] + cv->force_norm[s + 1]);
-                draw_capsule(fb, sx0, sy0, sx1, sy1, 2.4, force_heatmap(fnorm), 1.0);
+                draw_capsule_clip(fb, &vp_top, sx0, sy0, sx1, sy1, 2.4,
+                                  force_heatmap(fnorm), 1.0);
             }
         }
 
-        /* 5. Applied joint load arrows (amber) & support reactions (emerald) */
+        /* 5. Top Panel: Load & reaction arrows */
         if (arrow_ref > 1e-12 && alpha > 0.02) {
             for (int i = 0; i < njl; i++) {
                 const JointLoad* jl = stress_model_get_case_joint_load(model, case_idx, i);
@@ -1082,7 +1554,7 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                 double fy = (ax == 'Y') ? mag : 0.0;
                 double fz = (ax == 'Z') ? mag : 0.0;
 
-                double u, v, du, dv;
+                double u, v, du, dv, tx, ty;
                 project_vec(cam,
                             j_xyz[ji * 3 + 0] + alpha * disp_scale * d6[ji * 6 + 0],
                             j_xyz[ji * 3 + 1] + alpha * disp_scale * d6[ji * 6 + 1],
@@ -1091,13 +1563,12 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                 project_vec(cam, fx, fy, fz, &du, &dv);
                 double dlen = hypot(du, dv);
                 if (dlen > 1e-9) {
-                    double alen = 48.0 * alpha * (fabs(mag) / arrow_ref);
+                    double alen = 46.0 * alpha * (fabs(mag) / arrow_ref);
                     if (alen < 12.0 * alpha) alen = 12.0 * alpha;
-                    double tx = scr_cx + (u - mid_u) * px_scale;
-                    double ty = scr_cy - (v - mid_v) * px_scale;
+                    world_to_screen(&vp_top, u, v, &tx, &ty);
                     double ax_x = (du / dlen) * alen;
                     double ax_y = -(dv / dlen) * alen;
-                    draw_arrow(fb, tx - ax_x, ty - ax_y, tx, ty, c_load, 0.95);
+                    draw_arrow_clip(fb, &vp_top, tx - ax_x, ty - ax_y, tx, ty, c_load, 0.95);
                 }
             }
 
@@ -1105,7 +1576,7 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                 double rx = r6[i * 6 + 0], ry = r6[i * 6 + 1], rz = r6[i * 6 + 2];
                 double rmag = sqrt(rx * rx + ry * ry + rz * rz);
                 if (rmag < 1e-6 * arrow_ref) continue;
-                double u, v, du, dv;
+                double u, v, du, dv, sx, sy;
                 project_vec(cam,
                             j_xyz[i * 3 + 0] + alpha * disp_scale * d6[i * 6 + 0],
                             j_xyz[i * 3 + 1] + alpha * disp_scale * d6[i * 6 + 1],
@@ -1114,87 +1585,138 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
                 project_vec(cam, rx, ry, rz, &du, &dv);
                 double dlen = hypot(du, dv);
                 if (dlen > 1e-9) {
-                    double alen = 44.0 * alpha * (rmag / arrow_ref);
+                    double alen = 42.0 * alpha * (rmag / arrow_ref);
                     if (alen < 10.0 * alpha) alen = 10.0 * alpha;
-                    double sx = scr_cx + (u - mid_u) * px_scale;
-                    double sy = scr_cy - (v - mid_v) * px_scale;
+                    world_to_screen(&vp_top, u, v, &sx, &sy);
                     double ax_x = (du / dlen) * alen;
                     double ax_y = -(dv / dlen) * alen;
-                    draw_arrow(fb, sx - ax_x, sy - ax_y, sx, sy, c_react, 0.9);
+                    draw_arrow_clip(fb, &vp_top, sx - ax_x, sy - ax_y, sx, sy, c_react, 0.9);
                 }
             }
         }
 
-        /* 6. Joints & support markers */
+        /* 6. Top Panel: Joints & supports */
         for (int i = 0; i < nj; i++) {
             const Joint* j = stress_model_get_joint(model, i);
-            double u, v;
+            double u, v, sx, sy;
             project_vec(cam,
                         j_xyz[i * 3 + 0] + alpha * disp_scale * d6[i * 6 + 0],
                         j_xyz[i * 3 + 1] + alpha * disp_scale * d6[i * 6 + 1],
                         j_xyz[i * 3 + 2] + alpha * disp_scale * d6[i * 6 + 2],
                         &u, &v);
-            double sx = scr_cx + (u - mid_u) * px_scale;
-            double sy = scr_cy - (v - mid_v) * px_scale;
+            world_to_screen(&vp_top, u, v, &sx, &sy);
 
             if (stress_joint_get_is_support(j)) {
                 const char* rel = stress_joint_get_releases(j);
                 if (rel && rel[0] != '\0') {
-                    draw_capsule(fb, sx, sy + 4, sx - 6, sy + 13, 1.1, c_sup, 0.9);
-                    draw_capsule(fb, sx, sy + 4, sx + 6, sy + 13, 1.1, c_sup, 0.9);
-                    draw_capsule(fb, sx - 7, sy + 13, sx + 7, sy + 13, 1.1, c_sup, 0.9);
+                    draw_capsule_clip(fb, &vp_top, sx, sy + 4, sx - 6, sy + 13, 1.1, c_sup, 0.9);
+                    draw_capsule_clip(fb, &vp_top, sx, sy + 4, sx + 6, sy + 13, 1.1, c_sup, 0.9);
+                    draw_capsule_clip(fb, &vp_top, sx - 7, sy + 13, sx + 7, sy + 13, 1.1, c_sup, 0.9);
                 } else {
                     fill_rect(fb, (int)(sx - 5), (int)(sy - 5), 11, 11, c_sup);
                 }
             }
-            draw_circle(fb, sx, sy, 3.8, c_node, c_node_b);
+            draw_circle_clip(fb, &vp_top, sx, sy, 3.8, c_node, c_node_b);
         }
 
-        /* 7. Bottom HUD: Force colorbar + live phase & peak metrics */
-        draw_text(fb, 18, VIZ_H - 44, 1, txt_lo, "FORCE");
+        /* 7. Bottom-Left Panel: T (Shear) or N (Axial on pure trusses) */
+        if (is_truss) {
+            draw_text(fb, vp_bl.x0 + 10, vp_bl.y0 + 7, 1, txt_hi,
+                      "N DIAGRAM (AXIAL FORCE)");
+            char t_lbl[64];
+            snprintf(t_lbl, sizeof(t_lbl), "MAX |N|: %.2f %s", alpha * max_axial_mag, fu);
+            draw_text(fb, vp_bl.x1 - 140, vp_bl.y0 + 7, 1, txt_lo, t_lbl);
+            render_diagram_panel(fb, &vp_bl, curves, nm, cam, DIAG_AXIAL_N,
+                                 max_axial_mag, 34.0, alpha);
+        } else {
+            draw_text(fb, vp_bl.x0 + 10, vp_bl.y0 + 7, 1, txt_hi,
+                      "T DIAGRAM (SHEAR FORCE)");
+            char t_lbl[64];
+            snprintf(t_lbl, sizeof(t_lbl), "MAX |T|: %.2f %s", alpha * max_shear_mag, fu);
+            draw_text(fb, vp_bl.x1 - 140, vp_bl.y0 + 7, 1, txt_lo, t_lbl);
+            render_diagram_panel(fb, &vp_bl, curves, nm, cam, DIAG_SHEAR_T,
+                                 max_shear_mag, 34.0, alpha);
+        }
+
+        /* 8. Bottom-Right Panel: M (Bending Moment) */
+        draw_text(fb, vp_br.x0 + 10, vp_br.y0 + 7, 1, txt_hi,
+                  "M DIAGRAM (BENDING MOMENT)");
+        char m_lbl[64];
+        snprintf(m_lbl, sizeof(m_lbl), "MAX |M|: %.2f %s*%s", alpha * max_moment_mag, fu, lu);
+        draw_text(fb, vp_br.x1 - 158, vp_br.y0 + 7, 1, txt_lo, m_lbl);
+        render_diagram_panel(fb, &vp_br, curves, nm, cam, DIAG_MOMENT_M,
+                             max_moment_mag, 36.0, alpha);
+        if (is_truss) {
+            draw_text(fb, vp_br.x0 + 14, vp_br.y1 - 20, 1, txt_lo,
+                      "T AND M ARE ZERO (PIN-JOINTED TRUSS)");
+        }
+
+        /* 9. Bottom HUD */
+        draw_text(fb, 18, VIZ_H - 36, 1, txt_lo, "FORCE");
         for (int bx = 0; bx < 140; bx++) {
-            fill_rect(fb, 60 + bx, VIZ_H - 44, 1, 9, force_heatmap((double)bx / 139.0));
+            fill_rect(fb, 60 + bx, VIZ_H - 36, 1, 9, force_heatmap((double)bx / 139.0));
         }
-        draw_text(fb, 60, VIZ_H - 30, 1, txt_lo, "0");
-        draw_text(fb, 180, VIZ_H - 30, 1, txt_lo, "MAX");
+        draw_text(fb, 60, VIZ_H - 22, 1, txt_lo, "0");
+        draw_text(fb, 180, VIZ_H - 22, 1, txt_lo, "MAX");
 
-        char hud_r[128];
-        snprintf(hud_r, sizeof(hud_r), "PHASE: %3d%%  |  DISP: %.4f %s  |  MAX F: %.2f %s  |  MAX M: %.2f %s*%s",
+        char hud_r[160];
+        snprintf(hud_r, sizeof(hud_r),
+                 "PHASE: %3d%%  |  DISP: %.4f %s  |  MAX |T|: %.2f %s  |  MAX |M|: %.2f %s*%s",
                  (int)(alpha * 100.0 + 0.5),
                  alpha * max_joint_disp_3d, lu,
-                 alpha * max_force_mag, fu,
+                 alpha * (is_truss ? max_axial_mag : max_shear_mag), fu,
                  alpha * max_moment_mag, fu, lu);
-        draw_text(fb, 224, VIZ_H - 36, 1, txt_hi, hud_r);
+        draw_text(fb, 232, VIZ_H - 29, 1, txt_hi, hud_r);
 
-        /* Legend swatches on top right */
-        fill_rect(fb, VIZ_W - 185, 11, 8, 8, c_load);
-        draw_text(fb, VIZ_W - 172, 11, 1, txt_lo, "LOAD");
-        fill_rect(fb, VIZ_W - 125, 11, 8, 8, c_react);
-        draw_text(fb, VIZ_W - 112, 11, 1, txt_lo, "REACTION");
-        fill_rect(fb, VIZ_W - 185, 26, 8, 8, ref_c);
-        draw_text(fb, VIZ_W - 172, 26, 1, txt_lo, "UNDEFORMED");
-
-        /* 8. Filter and compress frame into APNG */
-        filter_up_scanlines(fb, filt);
-        if (zlib_compress_fixed(filt, (size_t)VIZ_H * ((size_t)VIZ_W * 3 + 1), &zbuf) != 0) {
-            io_err = 1;
-            break;
-        }
-        if (write_fctl(fp, seq++) != 0) { io_err = 1; break; }
+        /* 10. Quantize to 8-bit palette, extract delta sub-rect, filter & compress */
+        quantize_frame(vpal, fb, cur_idx);
         if (f == 0) {
-            if (write_chunk(fp, "IDAT", zbuf.data, (uint32_t)zbuf.len) != 0) {
+            filter_indexed_subframe(cur_idx, VIZ_W, VIZ_H, 0, filt);
+            if (zlib_compress_fixed(filt, (size_t)VIZ_H * ((size_t)VIZ_W + 1), &zbuf) != 0 ||
+                write_fctl_rect(fp, seq++, VIZ_W, VIZ_H, 0, 0, 0) != 0 ||
+                write_chunk(fp, "IDAT", zbuf.data, (uint32_t)zbuf.len) != 0) {
                 io_err = 1;
                 break;
             }
         } else {
+            int min_x = VIZ_W, max_x = -1, min_y = VIZ_H, max_y = -1;
+            for (int y = 0; y < VIZ_H; y++) {
+                size_t row = (size_t)y * (size_t)VIZ_W;
+                for (int x = 0; x < VIZ_W; x++) {
+                    if (cur_idx[row + (size_t)x] != prev_idx[row + (size_t)x]) {
+                        if (x < min_x) min_x = x;
+                        if (x > max_x) max_x = x;
+                        if (y < min_y) min_y = y;
+                        if (y > max_y) max_y = y;
+                    }
+                }
+            }
+            if (max_x < min_x) {
+                min_x = 0; max_x = 0; min_y = 0; max_y = 0;
+            }
+            int sub_w = max_x - min_x + 1;
+            int sub_h = max_y - min_y + 1;
+            for (int y = 0; y < sub_h; y++) {
+                size_t src_row = (size_t)(min_y + y) * (size_t)VIZ_W + (size_t)min_x;
+                size_t dst_row = (size_t)y * (size_t)sub_w;
+                for (int x = 0; x < sub_w; x++) {
+                    uint8_t cv = cur_idx[src_row + (size_t)x];
+                    uint8_t pv = prev_idx[src_row + (size_t)x];
+                    sub_idx[dst_row + (size_t)x] = (cv == pv) ? 0 : cv;
+                }
+            }
+            filter_indexed_subframe(sub_idx, sub_w, sub_h, 1, filt);
             fdat_buf.len = 0;
-            if (buf_push_be32(&fdat_buf, seq++) != 0 ||
+            if (zlib_compress_fixed(filt, (size_t)sub_h * ((size_t)sub_w + 1), &zbuf) != 0 ||
+                write_fctl_rect(fp, seq++, sub_w, sub_h, min_x, min_y, 1) != 0 ||
+                buf_push_be32(&fdat_buf, seq++) != 0 ||
                 buf_push_bytes(&fdat_buf, zbuf.data, zbuf.len) != 0 ||
                 write_chunk(fp, "fdAT", fdat_buf.data, (uint32_t)fdat_buf.len) != 0) {
                 io_err = 1;
                 break;
             }
         }
+        memcpy(prev_idx, cur_idx, (size_t)VIZ_W * (size_t)VIZ_H);
     }
 
     if (!io_err && write_chunk(fp, "IEND", NULL, 0) != 0) io_err = 1;
@@ -1207,6 +1729,10 @@ int example_render_apng(const StressModel* model, size_t case_idx, const char* o
     free(j_xyz);
     free(curves);
     free(fb);
+    free(cur_idx);
+    free(prev_idx);
+    free(sub_idx);
     free(filt);
+    free(vpal);
     return io_err ? -1 : 0;
 }
