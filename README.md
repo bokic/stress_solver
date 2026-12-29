@@ -20,6 +20,7 @@ A modern implementation of the structural analysis solver for **CIVILSOFT STRESS
 
 - `stress.h / .c`: Core structural analysis library in C.
 - `main.c`: C command-line wrapper.
+- `examples/`: Standalone C API example programs (`example01` .. `example15`) progressing from simple 2D trusses to 3D multi-story frames (pass `--png` to generate a looping animated PNG of forces and dislocations).
 - `Doxyfile`: Doxygen configuration for generating public C API HTML documentation.
 - `CMakeLists.txt`: Build configuration for the C project.
 - `build.sh`: Script for building the project with strict compiler flags.
