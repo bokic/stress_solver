@@ -1,5 +1,7 @@
 # STRESS Solver
 
+[![Documentation](https://github.com/bokic/stress_solver/actions/workflows/docs.yml/badge.svg)](https://bokic.github.io/stress_solver/)
+
 A modern implementation of the structural analysis solver for **CIVILSOFT STRESS Plus** `.DAT` files. This project provides a high-performance C implementation with a shared library and a standalone executable.
 
 ## Features
@@ -18,6 +20,7 @@ A modern implementation of the structural analysis solver for **CIVILSOFT STRESS
 
 - `stress.h / .c`: Core structural analysis library in C.
 - `main.c`: C command-line wrapper.
+- `Doxyfile`: Doxygen configuration for generating public C API HTML documentation.
 - `CMakeLists.txt`: Build configuration for the C project.
 - `build.sh`: Script for building the project with strict compiler flags.
 
@@ -76,6 +79,23 @@ cc my_app.c $(pkg-config --cflags --libs stress) -o my_app
 
 # Static library
 cc my_app.c $(pkg-config --cflags --libs --static stress) -o my_app
+```
+
+## API Documentation
+
+Online public C API documentation (generated from `stress.h` with Doxygen) is published on GitHub Pages:
+
+- **Online Docs**: https://bokic.github.io/stress_solver/
+- **Workflow**: Automatically built and deployed via [`.github/workflows/docs.yml`](.github/workflows/docs.yml) on pushes to `main` and version tags (in GitHub repository **Settings → Pages**, set **Source** to **GitHub Actions**).
+
+To build and preview the HTML documentation locally:
+
+```bash
+# Via CMake (outputs to build/docs/html/index.html)
+cmake --build build --target docs
+
+# Or directly with Doxygen
+doxygen Doxyfile
 ```
 
 ## Input File Format
