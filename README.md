@@ -4,6 +4,8 @@
 
 A modern implementation of the structural analysis solver for **CIVILSOFT STRESS Plus** `.DAT` files. This project provides a high-performance C implementation with a shared library and a standalone executable.
 
+![STRESS Solver — 15 Structural Analysis Examples in Action](assets/examples_showcase.png)
+
 ## Features
 
 - **High-Performance C Engine**: Built with zero external dependencies.
